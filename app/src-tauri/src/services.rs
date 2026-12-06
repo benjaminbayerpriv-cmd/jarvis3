@@ -147,6 +147,7 @@ impl Services {
     }
 
     pub(crate) fn start(&self) {
+        open_cli_terminal(self.daemon.clone());
         for service in [Service::Daemon, Service::Speech] {
             let endpoint = self.daemon.clone();
             let owned = Arc::clone(&self.owned);
@@ -248,6 +249,64 @@ fn start_service(
             Duration::from_secs(1)
         });
     }
+}
+
+/// Öffnet nach dem Start zusätzlich ein Terminal mit der Jarvis-CLI (`cli/jarvis`), sobald jarvisd antwortet.
+/// Abschalten mit `JARVIS_CLI_TERMINAL=0`. Ohne Checkout oder ohne `cli/jarvis` passiert nichts.
+fn open_cli_terminal(daemon: Endpoint) {
+    if env::var("JARVIS_CLI_TERMINAL").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")) {
+        return;
+    }
+    thread::spawn(move || {
+        let Some(root) = repo_root() else { return };
+        if !root.join("cli/Jarvis.java").is_file() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        while !daemon.healthy() {
+            if std::time::Instant::now() > deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        if let Err(error) = launch_terminal(&root, daemon.port) {
+            eprintln!("Jarvis3: Terminal mit CLI nicht geöffnet: {error}");
+        }
+    });
+}
+
+/// Shell-Zeile, die die CLI gegen den Daemon auf `port` startet (Pfad in einfachen Anführungszeichen).
+fn cli_shell_line(root: &Path, port: u16) -> String {
+    let script = root.join("cli/jarvis").display().to_string().replace('\'', "'\\''");
+    format!("'{script}' --url ws://127.0.0.1:{port}/ui")
+}
+
+#[cfg(target_os = "macos")]
+fn launch_terminal(root: &Path, port: u16) -> Result<(), String> {
+    // AppleScript-Zeichenkette: Rückwärtsstrich und Anführungszeichen maskieren
+    let line = cli_shell_line(root, port).replace('\\', "\\\\").replace('"', "\\\"");
+    let status = Command::new("osascript")
+        .args(["-e", &format!("tell application \"Terminal\" to do script \"{line}\"")])
+        .status()
+        .map_err(|error| error.to_string())?;
+    status.success().then_some(()).ok_or_else(|| format!("osascript meldete {status}"))
+}
+
+#[cfg(windows)]
+fn launch_terminal(root: &Path, port: u16) -> Result<(), String> {
+    let file = root.join("cli").join("Jarvis.java");
+    Command::new("cmd")
+        .args(["/c", "start", "Jarvis CLI", "cmd", "/k", "java"])
+        .arg(file)
+        .args(["--url", &format!("ws://127.0.0.1:{port}/ui")])
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn launch_terminal(_root: &Path, _port: u16) -> Result<(), String> {
+    Ok(())
 }
 
 fn listening(port: u16) -> bool {
@@ -415,6 +474,12 @@ impl Drop for Job {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cli_shell_line_quotes_paths_and_uses_the_daemon_port() {
+        let line = cli_shell_line(Path::new("/tmp/Jarvis 3/it's"), 7791);
+        assert_eq!(line, "'/tmp/Jarvis 3/it'\\''s/cli/jarvis' --url ws://127.0.0.1:7791/ui");
+    }
     use super::*;
     use std::{
         io::{BufRead, BufReader, Write},

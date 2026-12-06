@@ -1,0 +1,4 @@
+#!/bin/sh
+# Startet die Jarvis-CLI (Java 21+). Beispiel: cli/jarvis   |   cli/jarvis -p "Frage"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+exec java -Xshare:auto -XX:TieredStopAtLevel=1 "$DIR/Jarvis.java" "$@"
