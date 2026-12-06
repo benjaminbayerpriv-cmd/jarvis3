@@ -1,0 +1,1104 @@
+// Jarvis-CLI: Terminal-Oberfläche für jarvisd (WebSocket /ui), im Stil der Hermes-CLI.
+// Start: cli/jarvis            (Java 21+, keine Abhängigkeiten)
+//        cli/jarvis -p "Frage" (eine Antwort, dann Ende)     echo "Frage" | cli/jarvis
+import java.io.*;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class Jarvis {
+    static final String VERSION = "0.1.0";
+    static final Object L = new Object();            // schützt Bildschirm und Zustand
+    static String URL = System.getenv().getOrDefault("JARVIS_URL", "ws://127.0.0.1:7777/ui");
+
+    // ---------- Farben (256er-Palette wie Hermes: Gold bis Orange) ----------
+    static String GOLD = "\033[38;5;220m", AMBER = "\033[38;5;214m", ORANGE = "\033[38;5;208m", BRONZE = "\033[38;5;136m",
+        TEXT = "\033[38;5;252m", DIM = "\033[38;5;245m", DIMMER = "\033[38;5;239m", RED = "\033[38;5;203m",
+        GREEN = "\033[38;5;114m", CODE = "\033[38;5;180m", BOLD = "\033[1m", NOBOLD = "\033[22m", ITAL = "\033[3m",
+        NOITAL = "\033[23m", NOFG = "\033[39m", RESET = "\033[0m";
+    static boolean color = true;
+    static void noColor() {
+        GOLD = AMBER = ORANGE = BRONZE = TEXT = DIM = DIMMER = RED = GREEN = CODE = BOLD = NOBOLD = ITAL = NOITAL = NOFG = RESET = "";
+        color = false;
+    }
+
+    // ---------- Zustand ----------
+    static volatile boolean tty, outTty;
+    static final PrintStream out = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
+    static WebSocket ws;
+    static volatile boolean connected;
+    static String model = "", session = null, sessionTitle = "";
+    static boolean busy, reasoning, stopRequested, connLost;
+    static long runStart, stopAt, firstTokenMs = -1, lastRunMs = -1, sessionStart = System.currentTimeMillis();
+    static String pendingEcho = null;
+    static List<Map<String, Object>> models = new ArrayList<>(), commands = new ArrayList<>(), sessions = new ArrayList<>();
+    static final CountDownLatch ready = new CountDownLatch(2); // state + commands
+    static boolean gotState, gotCommands, wantHistory;
+    static int width = 100;
+    static String lastError = null;
+    static final CountDownLatch finished = new CountDownLatch(1); // für -p
+    static boolean oneShot, oneShotFailed;
+
+    // ---------- Einstieg ----------
+    public static void main(String[] args) throws Exception {
+        String prompt = null;
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "-h", "--help" -> { System.out.println(HELP_CLI); return; }
+                case "--selftest" -> { SelfTest.run(); return; }
+                case "--no-color" -> noColor();
+                case "--url" -> URL = args[++i];
+                case "-p", "--prompt" -> prompt = args[++i];
+                case "-v", "--version" -> { System.out.println("jarvis-cli " + VERSION); return; }
+                default -> { if (prompt == null && !args[i].startsWith("-")) prompt = args[i]; else { System.err.println("Unbekannte Option: " + args[i]); System.exit(2); } }
+            }
+        }
+        tty = System.console() != null;
+        outTty = tty && System.getenv("NO_COLOR") == null && !"dumb".equals(System.getenv("TERM"));
+        if (!outTty) noColor();
+        if (prompt == null && !tty) prompt = new String(System.in.readAllBytes(), StandardCharsets.UTF_8).strip();
+        oneShot = prompt != null;
+
+        if (!connect()) {
+            System.err.println("jarvisd ist nicht erreichbar (" + URL + "). Zuerst den Daemon starten: bun run core/src/index.ts");
+            System.exit(1);
+        }
+        if (oneShot) { runOneShot(prompt); return; }
+        Terminal.enterRaw();
+        Runtime.getRuntime().addShutdownHook(new Thread(Terminal::restore));
+        send(Map.of("type", "commands"));
+        ready.await(1500, TimeUnit.MILLISECONDS);
+        synchronized (L) { Banner.print(); Editor.drawBlock(); }
+        startTicker();
+        Editor.loop();
+    }
+
+    static final String HELP_CLI = """
+        jarvis-cli – Terminal-Oberfläche für Jarvis
+
+          jarvis                 Chat im Terminal
+          jarvis -p "Frage"      eine Antwort ausgeben und beenden
+          echo "Frage" | jarvis  dasselbe über Stdin
+
+          --url URL     Daemon-Adresse (Standard ws://127.0.0.1:7777/ui, auch JARVIS_URL)
+          --no-color    ohne Farben (auch NO_COLOR)
+          -h, -v        Hilfe, Version
+
+        Im Chat zeigt /hilfe alle Befehle.""";
+
+    static void runOneShot(String prompt) throws Exception {
+        ready.await(1500, TimeUnit.MILLISECONDS);
+        synchronized (L) { busy = true; runStart = System.nanoTime(); }
+        send(chatMsg(prompt));
+        if (!finished.await(600, TimeUnit.SECONDS)) oneShotFailed = true;
+        synchronized (L) { out.flush(); }
+        System.exit(oneShotFailed ? 1 : 0);
+    }
+
+    static Map<String, Object> chatMsg(String text) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("type", "chat"); m.put("text", text); m.put("session", session);
+        return m;
+    }
+
+    // ---------- Verbindung ----------
+    static boolean connect() {
+        try {
+            Listener l = new Listener();
+            ws = HttpClient.newHttpClient().newWebSocketBuilder().connectTimeout(java.time.Duration.ofSeconds(3))
+                .buildAsync(URI.create(URL), l).get(4, TimeUnit.SECONDS);
+            connected = true;
+            return true;
+        } catch (Exception e) { return false; }
+    }
+
+    static void send(Map<String, Object> m) {
+        WebSocket w = ws;
+        if (w != null && connected) w.sendText(Json.write(m), true);
+    }
+
+    static final class Listener implements WebSocket.Listener {
+        final StringBuilder buf = new StringBuilder();
+        @Override public void onOpen(WebSocket w) { w.request(1); }
+        @Override public CompletionStage<?> onText(WebSocket w, CharSequence data, boolean last) {
+            buf.append(data);
+            if (last) {
+                String s = buf.toString(); buf.setLength(0);
+                try { Object o = Json.parse(s); if (o instanceof Map<?, ?> m) { @SuppressWarnings("unchecked") var mm = (Map<String, Object>) m; Events.handle(mm); } }
+                catch (RuntimeException e) { /* unlesbare Nachricht ignorieren */ }
+            }
+            w.request(1);
+            return null;
+        }
+        @Override public CompletionStage<?> onClose(WebSocket w, int code, String reason) { lost(); return null; }
+        @Override public void onError(WebSocket w, Throwable error) { lost(); }
+    }
+
+    static void lost() {
+        synchronized (L) {
+            if (!connected) return;
+            connected = false;
+            if (oneShot) { oneShotFailed = true; finished.countDown(); return; }
+            if (busy) Events.finish("Verbindung zu jarvisd getrennt.");
+            Out.notice("Verbindung zu jarvisd getrennt – ich versuche es erneut …", RED);
+        }
+        Thread t = new Thread(() -> {
+            while (!connected) {
+                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                if (connect()) {
+                    send(Map.of("type", "commands"));
+                    synchronized (L) { Out.notice("Wieder verbunden.", GREEN); }
+                }
+            }
+        }, "reconnect");
+        t.setDaemon(true); t.start();
+    }
+
+    // ---------- Ticker: Spinner und Statuszeile ----------
+    static final String[] SPIN = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+    static void startTicker() {
+        Thread t = new Thread(() -> {
+            int n = 0;
+            while (true) {
+                try { Thread.sleep(120); } catch (InterruptedException e) { return; }
+                synchronized (L) {
+                    n++;
+                    if (busy && !Out.respOpen && !oneShot) Out.spinner(SPIN[n % SPIN.length]);
+                    else if (!busy && Editor.blockShown && n % 8 == 0) {
+                        int w = Terminal.width();
+                        if (w != width) { width = w; Editor.clearBlock(); Editor.drawBlock(); }
+                        else Editor.refreshStatus();
+                    }
+                    if (busy && stopRequested && System.currentTimeMillis() - stopAt > 4000) Events.finish("Abgebrochen.");
+                }
+            }
+        }, "ticker");
+        t.setDaemon(true); t.start();
+    }
+
+    // ---------- Absenden ----------
+    static void submit(String text) {
+        text = text.strip();
+        if (text.isEmpty()) return;
+        if (text.startsWith("/")) { Commands.run(text); return; }
+        if (text.startsWith("!")) { Commands.shell(text.substring(1).strip()); return; }
+        if (!connected) { synchronized (L) { Out.notice("Nicht verbunden.", RED); Editor.drawBlock(); } return; }
+        synchronized (L) {
+            Out.userEcho(text);
+            beginRun();
+            pendingEcho = text;
+        }
+        send(chatMsg(text));
+    }
+
+    static void beginRun() {
+        busy = true; reasoning = false; stopRequested = false; firstTokenMs = -1; runStart = System.nanoTime();
+        Out.resetRun();
+        Out.spinner(SPIN[0]);
+    }
+
+    static String shortModel(String m) {
+        if (m == null || m.isEmpty()) return "kein Modell";
+        String s = m.substring(m.lastIndexOf('/') + 1);
+        return s.replace(":free", "");
+    }
+
+    // ================================================================================================
+    // Ereignisse vom Daemon
+    // ================================================================================================
+    static final class Events {
+        static final Set<String> toolSeen = new HashSet<>();
+
+        @SuppressWarnings("unchecked")
+        static void handle(Map<String, Object> m) {
+            String type = Json.s(m.get("type"));
+            synchronized (L) {
+                switch (type) {
+                    case "state" -> {
+                        String mo = Json.s(m.get("model"));
+                        if (!mo.isEmpty()) model = mo;
+                        if (m.get("models") instanceof List<?> l) { models = new ArrayList<>(); for (Object o : l) if (o instanceof Map<?, ?> mm) models.add((Map<String, Object>) mm); }
+                        if (!gotState) { gotState = true; ready.countDown(); }
+                        if (Editor.blockShown && !busy) Editor.refreshStatus();
+                    }
+                    case "commands" -> {
+                        commands = new ArrayList<>();
+                        if (m.get("items") instanceof List<?> l) for (Object o : l) if (o instanceof Map<?, ?> mm) commands.add((Map<String, Object>) mm);
+                        if (!gotCommands) { gotCommands = true; ready.countDown(); }
+                    }
+                    case "session" -> { session = Json.s(m.get("id")); if (session.isEmpty()) session = null; }
+                    case "latency" -> { if (m.get("firstTokenMs") instanceof Number n) firstTokenMs = n.longValue(); }
+                    case "user" -> {
+                        String t = Json.s(m.get("text"));
+                        if (pendingEcho != null && pendingEcho.equals(t)) pendingEcho = null;
+                        else if (!oneShot) { // eine andere Oberfläche hat geschrieben
+                            if (Editor.blockShown) Editor.clearBlock();
+                            Out.userEcho(t);
+                            if (!busy) { beginRun(); }
+                        }
+                    }
+                    case "reasoning" -> { if (busy) reasoning = true; }
+                    case "delta" -> { if (busy) Out.text(Json.s(m.get("text"))); }
+                    case "tool" -> { if (busy) tool(m); }
+                    case "notice" -> Out.notice(Json.s(m.get("text")), AMBER);
+                    case "error" -> {
+                        String msg = Json.s(m.get("message"));
+                        if (busy) { lastError = msg; finish(msg); } else Out.notice(msg, RED);
+                    }
+                    case "done" -> { if (busy) finish(null); }
+                    case "stopped" -> { if (busy) finish(stopRequested ? "Abgebrochen." : null); }
+                    case "history" -> {
+                        sessions = new ArrayList<>();
+                        if (m.get("sessions") instanceof List<?> l) for (Object o : l) if (o instanceof Map<?, ?> mm) sessions.add((Map<String, Object>) mm);
+                        if (wantHistory) { wantHistory = false; Commands.printHistory(); }
+                    }
+                    case "messages" -> {
+                        String id = Json.s(m.get("session"));
+                        if (!id.isEmpty() && m.get("messages") instanceof List<?> l) {
+                            session = id;
+                            Commands.printMessages(l);
+                        }
+                    }
+                    default -> { /* Frames, Sprach- und Einstellungsereignisse betreffen das Terminal nicht */ }
+                }
+            }
+        }
+
+        static void tool(Map<String, Object> m) {
+            String id = Json.s(m.get("id")), status = Json.s(m.get("status")), name = Json.s(m.get("name"));
+            if (id.isEmpty()) id = name + "#" + toolSeen.size();
+            if ("error".equals(status)) {
+                String err = Json.s(m.get("error"));
+                Out.toolLine(RED + "✗ " + cleanTool(name) + (err.isEmpty() ? "" : ": " + Out.clip(err, 90)) + RESET);
+                return;
+            }
+            if (!toolSeen.add(id)) return;
+            Map<?, ?> in = m.get("input") instanceof Map<?, ?> x ? x : Map.of();
+            String detail = Json.s(m.get("title"));
+            if (detail.isEmpty()) for (String k : new String[]{"url", "name", "query", "text", "cmd", "combo", "id", "filePath", "path", "command"})
+                if (in.get(k) != null) { detail = Json.s(in.get(k)); break; }
+            Out.toolLine(AMBER + icon(name) + " " + BOLD + cleanTool(name) + NOBOLD + RESET + (detail.isEmpty() ? "" : DIM + "  " + Out.clip(detail.replace('\n', ' '), 70) + RESET));
+        }
+        static String cleanTool(String n) { return n.startsWith("jarvis_") ? n.substring(7) : n; }
+        static String icon(String n) {
+            String s = n.toLowerCase();
+            if (s.contains("click")) return "🖱 ";
+            if (s.contains("type") || s.contains("key")) return "⌨ ";
+            if (s.contains("scan")) return "🔎";
+            if (s.contains("shot")) return "📸";
+            if (s.contains("read") || s.contains("skill")) return "📖";
+            if (s.contains("tab") || s.contains("navigate") || s.contains("browser") || s.contains("web")) return "🌐";
+            if (s.contains("bash") || s.contains("shell")) return "💻";
+            if (s.contains("edit") || s.contains("write") || s.contains("patch")) return "✏️ ";
+            return "⚡";
+        }
+
+        // Antwort abschließen (error != null: Fehlermeldung anzeigen)
+        static void finish(String problem) {
+            if (!busy) return;
+            long ms = (System.nanoTime() - runStart) / 1_000_000;
+            busy = false; stopRequested = false; lastRunMs = ms;
+            Out.endResponse(ms, problem);
+            if (oneShot) { if (problem != null && !problem.equals("Abgebrochen.")) oneShotFailed = true; finished.countDown(); return; }
+            Editor.drawBlock();
+        }
+    }
+
+    // ================================================================================================
+    // Ausgabe: Zeilenumbruch, Markdown-Auszeichnung, Werkzeugzeilen
+    // ================================================================================================
+    static final class Out {
+        static boolean pendingSpace, respOpen, spinning, bold, code, ital, heading, fence, atLineStart = true, skipEol;
+        static int col, wordW, ticks, stars;
+        static StringBuilder word = new StringBuilder();
+        static boolean sawText;
+
+        static void resetRun() { pendingSpace = false; respOpen = false; sawText = false; col = 0; word.setLength(0); wordW = 0; ticks = 0; stars = 0; bold = code = ital = heading = fence = false; atLineStart = true; skipEol = false; Events.toolSeen.clear(); }
+
+        static void raw(String s) { out.print(s); out.flush(); }
+        static String rule(int w) { return "─".repeat(Math.max(0, w)); }
+        static int cols() { return Math.max(40, Math.min(width, 140)); }
+
+        static String clip(String s, int max) {
+            if (visible(s) <= max) return s;
+            StringBuilder b = new StringBuilder(); int w = 0;
+            for (int i = 0; i < s.length(); ) { int cp = s.codePointAt(i); int cw = Text.cw(cp); if (w + cw > max - 1) break; b.appendCodePoint(cp); w += cw; i += Character.charCount(cp); }
+            return b + "…";
+        }
+        static int visible(String s) { return Text.width(Text.stripAnsi(s)); }
+
+        static void spinner(String frame) {
+            if (oneShot || !outTty) return;
+            long s = (System.nanoTime() - runStart) / 1_000_000_000L;
+            String label = stopRequested ? "bricht ab" : reasoning ? "denkt nach" : "arbeitet";
+            raw("\r\033[2K  " + AMBER + frame + " " + label + " …" + DIM + " " + s + "s · Strg+C bricht ab" + RESET);
+            spinning = true;
+        }
+        static void clearSpinner() { if (spinning) { raw("\r\033[2K"); spinning = false; } }
+
+        static void userEcho(String text) {
+            if (oneShot) return;
+            Editor.clearBlock();
+            raw(AMBER + BOLD + "❯ " + NOBOLD + TEXT + text + RESET + "\n");
+        }
+
+        static void notice(String text, String c) {
+            if (oneShot) { System.err.println(text); return; }
+            boolean redraw = Editor.blockShown;
+            if (redraw) Editor.clearBlock();
+            clearSpinner();
+            if (respOpen && col > 0) { raw("\n"); col = 0; }
+            raw(c + "ⓘ " + text + RESET + "\n");
+            if (busy && !respOpen) spinner(SPIN[0]);
+            if (redraw) Editor.drawBlock();
+        }
+
+        static void toolLine(String body) {
+            if (oneShot) return;
+            clearSpinner();
+            if (respOpen && col > 0) { flushWord(); raw("\n"); col = 0; atLineStart = true; }
+            raw(DIMMER + "┊ " + RESET + body + "\n");
+            if (busy && !respOpen) spinner(SPIN[0]);
+        }
+
+        static void header() {
+            respOpen = true;
+            if (oneShot) return;
+            clearSpinner();
+            int w = cols();
+            raw(BRONZE + "╭─ " + GOLD + BOLD + "✦ Jarvis " + NOBOLD + BRONZE + rule(w - 12) + RESET + "\n");
+            col = 0;
+        }
+
+        // Textstrom einspeisen
+        static void text(String s) {
+            if (s.isEmpty()) return;
+            if (firstTokenMs < 0) firstTokenMs = (System.nanoTime() - runStart) / 1_000_000;
+            if (!respOpen) header();
+            sawText = true;
+            if (oneShot || !outTty) { out.print(s); out.flush(); return; }
+            feed(s);
+            out.flush();
+        }
+
+        static void style(String s) { word.append(s); }
+        static void put(int cp) { word.appendCodePoint(cp); wordW += Text.cw(cp); }
+
+        static void flushWord() {
+            if (word.length() == 0) return;
+            int limit = cols() - 3;
+            if (col > 0 && col + (pendingSpace ? 1 : 0) + wordW > limit) { out.print("\n"); col = 0; }
+            else if (col > 0 && pendingSpace) { out.print(' '); col++; }
+            pendingSpace = false;
+            if (col == 0) { out.print("  "); col = 0; }
+            out.print(word);
+            col += wordW;
+            word.setLength(0); wordW = 0;
+        }
+        static void newline() { flushWord(); pendingSpace = false; out.print("\n"); col = 0; atLineStart = true; skipEol = false; if (heading) { heading = false; style(NOBOLD + NOFG + TEXT); } }
+
+        static void applyTicks(char next) {
+            if (ticks == 0) return;
+            if (ticks >= 3 && atLineStart) { fence = !fence; skipEol = true; style(fence ? DIM : TEXT); ticks = 0; atLineStart = false; return; }
+            if (!fence) {
+                if (ticks % 2 == 1) { code = !code; style(code ? CODE : NOFG + TEXT); }
+            } else for (int i = 0; i < ticks; i++) put('`');
+            ticks = 0; atLineStart = false;
+        }
+        static void applyStars(char next) {
+            if (stars == 0) return;
+            if (fence) { for (int i = 0; i < stars; i++) put('*'); stars = 0; return; }
+            if (stars == 1 && atLineStart && next == ' ') { style(AMBER); put('•'); style(TEXT); stars = 0; atLineStart = false; return; }
+            if (stars >= 2) { bold = !bold; style(bold ? BOLD : NOBOLD); stars -= 2; }
+            if (stars == 1) { ital = !ital; style(ital ? ITAL : NOITAL); stars = 0; }
+            atLineStart = false;
+        }
+
+        static void feed(String s) {
+            for (int i = 0; i < s.length(); ) {
+                int cp = s.codePointAt(i); i += Character.charCount(cp);
+                char c = cp < 0x10000 ? (char) cp : '?';
+                if (skipEol) { if (c == '\n') { skipEol = false; atLineStart = true; } continue; }
+                if (c == '`') { ticks++; continue; }
+                if (c == '*' && !fence) { stars++; continue; }
+                applyTicks(c); applyStars(c);
+                if (skipEol) { if (c == '\n') { skipEol = false; atLineStart = true; } continue; }
+                if (c == '\r') continue;
+                if (c == '\n') { newline(); continue; }
+                if (fence) { // Codeblock: nichts umbrechen außer bei Zeilenbreite
+                    if (col + wordW >= cols() - 3) { flushWord(); out.print("\n"); col = 0; }
+                    if (c == ' ') { word.append(' '); wordW++; flushWord(); } else put(cp);
+                    atLineStart = false; continue;
+                }
+                if (atLineStart && c == '#') { heading = true; continue; }
+                if (heading && atLineStart && c == ' ') { atLineStart = false; style(BOLD + AMBER); continue; }
+                if (atLineStart && c == '-' ) { // Aufzählung "- "
+                    if (i < s.length() && s.charAt(i) == ' ') { style(AMBER); put('•'); style(TEXT); i++; atLineStart = false; word.append(' '); wordW++; flushWord(); continue; }
+                }
+                if (c == ' ' || c == '\t') { flushWord(); if (col > 0) pendingSpace = true; atLineStart = false; continue; }
+                atLineStart = false;
+                put(cp);
+                if (wordW > cols() - 4) flushWord();
+            }
+        }
+
+        static void endResponse(long ms, String problem) {
+            clearSpinner();
+            if (oneShot || !outTty) {
+                if (respOpen && col >= 0) out.print("\n");
+                if (problem != null) System.err.println(problem);
+                out.flush(); return;
+            }
+            if (respOpen) {
+                applyTicks(' '); applyStars(' ');
+                flushWord();
+                if (col > 0) out.print("\n");
+                out.print(RESET);
+                String t = fmt(ms) + (firstTokenMs >= 0 ? " · erstes Wort " + firstTokenMs + " ms" : "");
+                int w = cols();
+                out.print(BRONZE + "╰" + rule(Math.max(2, w - visible(t) - 5)) + " " + DIM + t + BRONZE + " ─" + RESET + "\n");
+            } else if (problem == null && !sawText) {
+                out.print(DIM + "(keine Textantwort · " + fmt(ms) + ")" + RESET + "\n");
+            }
+            if (problem != null) out.print((problem.equals("Abgebrochen.") ? DIM : RED + "✗ ") + problem + RESET + "\n");
+            respOpen = false; col = 0;
+            out.flush();
+        }
+        // Verlaufsanzeige: Antwort ohne Zeitangabe schließen
+        static void closeQuiet() {
+            applyTicks(' '); applyStars(' '); flushWord();
+            if (col > 0) out.print("\n");
+            out.print(RESET + BRONZE + "╰" + rule(cols() - 1) + RESET + "\n");
+            respOpen = false; col = 0; out.flush();
+        }
+        static String fmt(long ms) { return ms < 1000 ? ms + " ms" : String.format(Locale.ROOT, "%.1f s", ms / 1000.0); }
+    }
+
+    // ================================================================================================
+    // Banner und Startfeld
+    // ================================================================================================
+    static final class Banner {
+        static final String[] LOGO = {
+            "     ██╗ █████╗ ██████╗ ██╗   ██╗██╗███████╗",
+            "     ██║██╔══██╗██╔══██╗██║   ██║██║██╔════╝",
+            "     ██║███████║██████╔╝██║   ██║██║███████╗",
+            "██   ██║██╔══██║██╔══██╗╚██╗ ██╔╝██║╚════██║",
+            "╚█████╔╝██║  ██║██║  ██║ ╚████╔╝ ██║███████║",
+            " ╚════╝ ╚═╝  ╚═╝╚═╝  ╚═╝  ╚═══╝  ╚═╝╚══════╝"};
+        static final int[] GRAD = {226, 220, 214, 214, 208, 208};
+        static final String[][] TOOLS = {
+            {"desktop", "scan, click, type, focus, scroll, read, shot, key, open_app, windows"},
+            {"browser", "tab_open, tab_list, tab_adopt, tab_release, tab_close, navigate, wait, back"},
+            {"sprache", "live, diktat"}};
+        static final String[] TIPS = {
+            "Strg+C bricht die laufende Antwort ab.", "/modell wechselt das Modell, /verlauf öffnet alte Chats.",
+            "!befehl führt einen Shell-Befehl direkt aus.", "Tab vervollständigt /Befehle, Pfeil hoch holt frühere Eingaben.",
+            "jarvis -p \"Frage\" gibt eine einzelne Antwort aus."};
+
+        static void print() {
+            width = Terminal.width();
+            int w = Math.min(width, 150);
+            StringBuilder b = new StringBuilder("\n");
+            if (w >= 62) for (int i = 0; i < LOGO.length; i++) b.append("\033[38;5;").append(GRAD[i]).append("m").append(color ? LOGO[i] : LOGO[i]).append(RESET).append("\n");
+            else b.append(GOLD).append(BOLD).append("JARVIS").append(RESET).append("\n");
+            b.append("\n");
+            int toolCount = 0; for (String[] t : TOOLS) toolCount += t[1].split(",").length;
+            List<String> cmds = new ArrayList<>(), skills = new ArrayList<>();
+            for (Map<String, Object> c : commands) { String n = Json.s(c.get("name")); if ("skill".equals(Json.s(c.get("source")))) skills.add(n); else cmds.add(n); }
+            String title = " Jarvis CLI v" + VERSION + " · lokal · " + URL.replaceFirst("^ws://", "").replaceFirst("/ui$", "") + " ";
+            boolean two = w >= 96;
+            int inner = w - 4;
+            int leftW = two ? Math.min(58, inner * 11 / 20) : inner, rightW = two ? inner - leftW - 3 : inner;
+            List<String> left = new ArrayList<>(), right = new ArrayList<>();
+            left.add(AMBER + BOLD + "Verfügbare Werkzeuge" + RESET);
+            for (String[] t : TOOLS) left.add(GOLD + t[0] + RESET + DIM + ": " + t[1] + RESET);
+            right.add(AMBER + BOLD + "Befehle und Skills" + RESET);
+            right.add(GOLD + "befehle" + RESET + DIM + ": " + join(cmds, 14) + RESET);
+            right.add(GOLD + "skills" + RESET + DIM + ": " + (skills.isEmpty() ? "–" : join(skills, 10)) + RESET);
+            List<String> foot = new ArrayList<>();
+            foot.add(DIM + shortModel(model) + " · " + toolCount + " Werkzeuge · " + (cmds.size() + skills.size()) + " Befehle/Skills · /hilfe" + RESET);
+            foot.add(DIM + Terminal.cwd() + RESET);
+            foot.add(DIM + "Chat: " + (session == null ? "neu" : session.substring(0, Math.min(12, session.length()))) + RESET);
+            List<String> body = new ArrayList<>();
+            if (two) {
+                List<String> l = wrapAll(left, leftW), r = wrapAll(right, rightW);
+                int n = Math.max(l.size(), r.size());
+                for (int i = 0; i < n; i++) body.add(pad(i < l.size() ? l.get(i) : "", leftW) + BRONZE + " │ " + RESET + pad(i < r.size() ? r.get(i) : "", rightW));
+            } else { body.addAll(wrapAll(left, inner)); body.add(""); body.addAll(wrapAll(right, inner)); }
+            body.add(""); for (String f : foot) body.addAll(wrapAll(List.of(f), inner));
+            b.append(BRONZE).append("╭─").append(GOLD).append(title).append(BRONZE).append(Out.rule(w - 2 - 1 - Out.visible(title))).append("╮").append(RESET).append("\n");
+            for (String line : body) b.append(BRONZE).append("│ ").append(RESET).append(pad(line, inner)).append(BRONZE).append(" │").append(RESET).append("\n");
+            b.append(BRONZE).append("╰").append(Out.rule(w - 2)).append("╯").append(RESET).append("\n\n");
+            b.append(AMBER).append("✦ Tipp: ").append(DIM).append(Out.clip(TIPS[(int) (System.currentTimeMillis() / 60000 % TIPS.length)], w - 10)).append(RESET).append("\n\n");
+            Out.raw(b.toString());
+        }
+        static String join(List<String> l, int max) {
+            if (l.isEmpty()) return "–";
+            List<String> s = l.size() > max ? l.subList(0, max) : l;
+            return String.join(", ", s) + (l.size() > max ? ", +" + (l.size() - max) + " weitere" : "");
+        }
+        static String pad(String s, int w) { int v = Out.visible(s); return v >= w ? s : s + " ".repeat(w - v); }
+        static List<String> wrapAll(List<String> in, int w) {
+            List<String> res = new ArrayList<>();
+            for (String line : in) {
+                if (Out.visible(line) <= w) { res.add(line); continue; }
+                // einfacher Umbruch an Kommas/Leerzeichen, Farbe der Zeile bleibt in jedem Stück
+                String prefix = line.startsWith("\033") ? line.substring(0, line.indexOf('m') + 1) : "";
+                StringBuilder cur = new StringBuilder();
+                for (String word : line.split("(?<= )")) {
+                    if (Out.visible(cur + word) > w && cur.length() > 0) { res.add(cur.toString().stripTrailing() + RESET); cur = new StringBuilder("  " + prefix); }
+                    cur.append(word);
+                }
+                if (cur.length() > 0) res.add(cur.toString());
+            }
+            return res;
+        }
+    }
+
+    // ================================================================================================
+    // Eingabefeld (rohes Terminal): Linie, ❯-Zeile, Linie, Statuszeile
+    // ================================================================================================
+    static final class Editor {
+        static StringBuilder buf = new StringBuilder();
+        static int cur = 0;
+        static boolean blockShown;
+        static final List<String> history = new ArrayList<>();
+        static int hpos = -1; static String draft = "";
+        static long lastCtrlC = 0;
+        static final Path HFILE = Path.of(System.getProperty("user.home"), ".jarvis3", "cli-history");
+
+        static void loadHistory() {
+            try { if (Files.exists(HFILE)) history.addAll(Files.readAllLines(HFILE, StandardCharsets.UTF_8)); } catch (IOException e) { /* ohne Verlauf weiter */ }
+        }
+        static void remember(String t) {
+            if (t.isBlank() || (!history.isEmpty() && history.get(history.size() - 1).equals(t))) return;
+            history.add(t);
+            try { Files.createDirectories(HFILE.getParent()); Files.write(HFILE, history.subList(Math.max(0, history.size() - 500), history.size()), StandardCharsets.UTF_8); } catch (IOException e) { /* ignorieren */ }
+        }
+
+        static String statusLine() {
+            int w = cols();
+            String left = " " + GOLD + "✦ " + RESET + AMBER + shortModel(model) + RESET + DIM
+                + (firstTokenMs >= 0 && lastRunMs >= 0 ? " · erstes Wort " + firstTokenMs + " ms" : "")
+                + " · Sitzung " + clock((System.currentTimeMillis() - sessionStart) / 1000) + " · " + Terminal.cwdShort() + RESET;
+            String right = DIM + "/ Befehle · ! Shell " + RESET;
+            int gap = (w - 1) - Out.visible(left) - Out.visible(right); // letzte Spalte frei lassen, sonst bricht das Terminal um
+            if (!connected) return " " + RED + "✗ nicht verbunden" + RESET;
+            return gap >= 2 ? left + " ".repeat(gap) + right : left;
+        }
+        static String hintLine() {
+            String s = buf.toString();
+            if (s.startsWith("/") && !s.contains(" ")) {
+                List<String> m = matches(s.substring(1));
+                if (!m.isEmpty()) {
+                    StringBuilder b = new StringBuilder(" ");
+                    int w = cols() - 2;
+                    for (String n : m) { if (Out.visible(b.toString()) + n.length() + 4 > w) { b.append(DIM).append("…"); break; } b.append(AMBER).append("/").append(n).append(RESET).append("  "); }
+                    return b.toString();
+                }
+            }
+            return statusLine();
+        }
+        static int cols() { return Math.max(40, width); }
+        static String clock(long s) { return s < 60 ? s + "s" : s < 3600 ? (s / 60) + "m" + (s % 60) + "s" : (s / 3600) + "h" + ((s % 3600) / 60) + "m"; }
+
+        static List<String> allCommands() {
+            LinkedHashSet<String> s = new LinkedHashSet<>(Commands.LOCAL.keySet());
+            for (Map<String, Object> c : commands) s.add(Json.s(c.get("name")));
+            s.removeIf(String::isEmpty);
+            return new ArrayList<>(s);
+        }
+        static List<String> matches(String prefix) {
+            List<String> r = new ArrayList<>();
+            for (String n : allCommands()) if (n.startsWith(prefix)) r.add(n);
+            return r;
+        }
+
+        // Block neu zeichnen; Cursor steht danach in der Eingabezeile
+        static void drawBlock() {
+            width = Terminal.widthCached();
+            int w = cols();
+            StringBuilder b = new StringBuilder();
+            b.append(DIMMER).append(Out.rule(w)).append(RESET).append("\n");
+            b.append("\n");
+            b.append(DIMMER).append(Out.rule(w)).append(RESET).append("\n");
+            b.append(hintLine());
+            b.append("\033[2A");
+            blockShown = true;
+            Out.raw(b.toString());
+            redrawInput();
+        }
+        static void clearBlock() {
+            if (!blockShown) return;
+            Out.raw("\r\033[1A\033[J");
+            blockShown = false;
+        }
+        static void refreshStatus() { if (blockShown) Out.raw("\0337\033[2B\r\033[2K" + hintLine() + "\0338"); }
+
+        static int[] window() { // [start, end) der sichtbaren Zeichen
+            int avail = cols() - 3;
+            String s = buf.toString();
+            int start = 0;
+            while (Text.width(s.substring(start, cur)) > avail - 1 && start < cur) start += Character.charCount(s.codePointAt(start));
+            int end = start, wd = 0;
+            while (end < s.length()) { int cp = s.codePointAt(end); int cw = Text.cw(cp); if (wd + cw > avail) break; wd += cw; end += Character.charCount(cp); }
+            return new int[]{start, end};
+        }
+        static void redrawInput() {
+            if (!blockShown) return;
+            int[] win = window();
+            String s = buf.toString();
+            String shown = s.substring(win[0], win[1]);
+            int curCol = 2 + Text.width(s.substring(win[0], cur));
+            Out.raw("\r\033[2K" + AMBER + BOLD + "❯ " + NOBOLD + TEXT + shown + RESET + "\r" + (curCol > 0 ? "\033[" + curCol + "C" : "")
+                + "\0337\033[2B\r\033[2K" + hintLine() + "\0338");
+        }
+
+        static void insert(String t) { buf.insert(cur, t); cur += t.length(); hpos = -1; redrawInput(); }
+        static void setBuf(String t) { buf = new StringBuilder(t); cur = t.length(); redrawInput(); }
+
+        static void complete() {
+            String s = buf.toString();
+            if (!s.startsWith("/") || s.contains(" ")) return;
+            List<String> m = matches(s.substring(1));
+            if (m.isEmpty()) return;
+            String common = m.get(0);
+            for (String n : m) { int i = 0; while (i < common.length() && i < n.length() && common.charAt(i) == n.charAt(i)) i++; common = common.substring(0, i); }
+            setBuf("/" + common + (m.size() == 1 ? " " : ""));
+        }
+
+        static void enter() {
+            String text;
+            synchronized (L) { text = buf.toString(); buf.setLength(0); cur = 0; hpos = -1; }
+            remember(text);
+            if (text.isBlank()) { synchronized (L) { redrawInput(); } return; }
+            if (text.strip().startsWith("/") || text.strip().startsWith("!")) { synchronized (L) { clearBlock(); Out.raw(AMBER + BOLD + "❯ " + NOBOLD + TEXT + text + RESET + "\n"); } submit(text); return; }
+            submit(text);
+        }
+
+        static void loop() throws IOException {
+            loadHistory();
+            InputStream in = System.in;
+            while (true) {
+                int b = in.read();
+                if (b < 0) quit();
+                if (b == 0x1b) { escape(in); continue; }
+                synchronized (L) {
+                    if (busy) { if (b == 3) interrupt(); continue; }
+                    switch (b) {
+                        case 13, 10 -> { }
+                        case 3 -> { ctrlC(); continue; }
+                        case 4 -> { if (buf.length() == 0) { quit(); } else if (cur < buf.length()) { del(); } continue; }
+                        case 1 -> { cur = 0; redrawInput(); continue; }
+                        case 5 -> { cur = buf.length(); redrawInput(); continue; }
+                        case 11 -> { buf.setLength(cur); redrawInput(); continue; }
+                        case 21 -> { buf.delete(0, cur); cur = 0; redrawInput(); continue; }
+                        case 23 -> { int s = wordStart(); buf.delete(s, cur); cur = s; redrawInput(); continue; }
+                        case 12 -> { Out.raw("\033[2J\033[H"); blockShown = false; drawBlock(); continue; }
+                        case 9 -> { complete(); continue; }
+                        case 127, 8 -> { if (cur > 0) { int n = Character.charCount(buf.codePointBefore(cur)); buf.delete(cur - n, cur); cur -= n; hpos = -1; redrawInput(); } continue; }
+                        default -> { }
+                    }
+                }
+                if (b == 13 || b == 10) { enter(); continue; }
+                if (b < 32) continue;
+                String ch = readUtf8(in, b);
+                synchronized (L) { insert(ch); }
+            }
+        }
+
+        static void del() { int n = Character.charCount(buf.codePointAt(cur)); buf.delete(cur, cur + n); redrawInput(); }
+        static int wordStart() { int i = cur; while (i > 0 && buf.charAt(i - 1) == ' ') i--; while (i > 0 && buf.charAt(i - 1) != ' ') i--; return i; }
+        static int wordEnd() { int i = cur; while (i < buf.length() && buf.charAt(i) == ' ') i++; while (i < buf.length() && buf.charAt(i) != ' ') i++; return i; }
+
+        static String readUtf8(InputStream in, int b) throws IOException {
+            int n = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : b >= 0xC0 ? 1 : 0;
+            byte[] bytes = new byte[n + 1]; bytes[0] = (byte) b;
+            for (int i = 1; i <= n; i++) bytes[i] = (byte) in.read();
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+
+        static void escape(InputStream in) throws IOException {
+            for (int i = 0; i < 10 && in.available() == 0; i++) try { Thread.sleep(3); } catch (InterruptedException e) { return; }
+            if (in.available() == 0) return; // einzelnes Esc
+            int c = in.read();
+            if (c == 'O') { int d = in.read(); synchronized (L) { if (!busy) { if (d == 'H') { cur = 0; redrawInput(); } else if (d == 'F') { cur = buf.length(); redrawInput(); } } } return; }
+            if (c != '[') {
+                synchronized (L) { if (!busy) { if (c == 'b') { cur = wordStart(); redrawInput(); } else if (c == 'f') { cur = wordEnd(); redrawInput(); } else if (c == 127) { int s = wordStart(); buf.delete(s, cur); cur = s; redrawInput(); } } }
+                return;
+            }
+            StringBuilder p = new StringBuilder(); int f;
+            while (true) { f = in.read(); if (f < 0 || (f >= 0x40 && f <= 0x7e)) break; p.append((char) f); }
+            String params = p.toString();
+            if (f == '~' && params.equals("200")) { paste(in); return; }
+            synchronized (L) {
+                if (busy) return;
+                boolean word = params.contains(";5") || params.contains(";3");
+                switch (f) {
+                    case 'D' -> { if (word) cur = wordStart(); else if (cur > 0) cur -= Character.charCount(buf.codePointBefore(cur)); redrawInput(); }
+                    case 'C' -> { if (word) cur = wordEnd(); else if (cur < buf.length()) cur += Character.charCount(buf.codePointAt(cur)); redrawInput(); }
+                    case 'A' -> { if (!history.isEmpty()) { if (hpos < 0) { draft = buf.toString(); hpos = history.size(); } if (hpos > 0) { hpos--; setBuf(history.get(hpos)); } } }
+                    case 'B' -> { if (hpos >= 0) { hpos++; if (hpos >= history.size()) { hpos = -1; setBuf(draft); } else setBuf(history.get(hpos)); } }
+                    case 'H' -> { cur = 0; redrawInput(); }
+                    case 'F' -> { cur = buf.length(); redrawInput(); }
+                    case '~' -> {
+                        switch (params) {
+                            case "3" -> { if (cur < buf.length()) del(); }
+                            case "1", "7" -> { cur = 0; redrawInput(); }
+                            case "4", "8" -> { cur = buf.length(); redrawInput(); }
+                            default -> { }
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        }
+
+        static void paste(InputStream in) throws IOException {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] end = "\033[201~".getBytes(StandardCharsets.US_ASCII);
+            while (true) {
+                int b = in.read(); if (b < 0) break;
+                bo.write(b);
+                byte[] a = bo.toByteArray();
+                if (a.length >= end.length && Arrays.equals(Arrays.copyOfRange(a, a.length - end.length, a.length), end)) { bo.reset(); bo.write(a, 0, a.length - end.length); break; }
+            }
+            String t = bo.toString(StandardCharsets.UTF_8).replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ').replace("\t", " ");
+            synchronized (L) { if (!busy) insert(t); }
+        }
+
+        static void ctrlC() {
+            if (buf.length() > 0) { buf.setLength(0); cur = 0; redrawInput(); lastCtrlC = 0; return; }
+            long now = System.currentTimeMillis();
+            if (now - lastCtrlC < 1500) quit();
+            lastCtrlC = now;
+            Out.raw("\0337\033[2B\r\033[2K " + DIM + "Noch einmal Strg+C zum Beenden." + RESET + "\0338");
+        }
+        static void interrupt() {
+            if (stopRequested) return;
+            stopRequested = true; stopAt = System.currentTimeMillis();
+            Map<String, Object> m = new LinkedHashMap<>(); m.put("type", "stop"); m.put("session", session);
+            send(m);
+        }
+        static void quit() {
+            synchronized (L) { if (blockShown) clearBlock(); Out.raw(DIM + "Bis bald.\n" + RESET); }
+            Terminal.restore();
+            System.exit(0);
+        }
+    }
+
+    // ================================================================================================
+    // Befehle mit Schrägstrich und !shell
+    // ================================================================================================
+    static final class Commands {
+        static final LinkedHashMap<String, String> LOCAL = new LinkedHashMap<>();
+        static {
+            LOCAL.put("hilfe", "Alle Befehle anzeigen"); LOCAL.put("help", "Alle Befehle anzeigen");
+            LOCAL.put("neu", "Neuen Chat beginnen"); LOCAL.put("new", "Neuen Chat beginnen");
+            LOCAL.put("stop", "Laufende Antwort abbrechen");
+            LOCAL.put("modell", "Modell wählen: /modell <Name> oder ohne Name die Liste"); LOCAL.put("model", "wie /modell");
+            LOCAL.put("verlauf", "Frühere Chats auflisten"); LOCAL.put("history", "wie /verlauf");
+            LOCAL.put("oeffnen", "Chat öffnen: /oeffnen <Nr oder ID>"); LOCAL.put("open", "wie /oeffnen");
+            LOCAL.put("befehle", "Alle Befehle des Daemons"); LOCAL.put("skills", "Verfügbare Skills");
+            LOCAL.put("live", "Sprachmodus an/aus"); LOCAL.put("diktat", "Diktieren an/aus");
+            LOCAL.put("beenden", "CLI beenden"); LOCAL.put("quit", "CLI beenden"); LOCAL.put("exit", "CLI beenden");
+        }
+        static final Set<String> APP_ONLY = Set.of("vorschau", "projekte", "einstellungen", "erweiterungen", "import");
+
+        static void run(String line) {
+            String body = line.substring(1).strip();
+            String name = body.contains(" ") ? body.substring(0, body.indexOf(' ')) : body;
+            String args = body.substring(name.length()).strip();
+            switch (name.toLowerCase(Locale.ROOT)) {
+                case "hilfe", "help" -> show(help());
+                case "beenden", "quit", "exit" -> Editor.quit();
+                case "neu", "new" -> {
+                    synchronized (L) { session = null; sessionTitle = ""; }
+                    send(Map.of("type", "new"));
+                    show(DIM + "Neuer Chat." + RESET);
+                }
+                case "stop" -> { synchronized (L) { if (busy) Editor.interrupt(); } show(DIM + "Nichts zu stoppen." + RESET, false); }
+                case "modell", "model" -> modell(args);
+                case "verlauf", "history" -> { synchronized (L) { wantHistory = true; } send(Map.of("type", "history")); }
+                case "oeffnen", "open", "öffnen" -> oeffnen(args);
+                case "befehle" -> show(listCommands(false));
+                case "skills" -> show(listCommands(true));
+                case "live", "diktat" -> {
+                    boolean off = args.equalsIgnoreCase("aus") || args.equalsIgnoreCase("off");
+                    String mode = off ? "off" : name.equalsIgnoreCase("live") ? "live" : "dictate";
+                    send(Map.of("type", "voice", "mode", mode));
+                    show(DIM + (off ? "Sprache aus." : "Sprachmodus „" + name + "“ angefordert.") + RESET);
+                }
+                default -> {
+                    if (APP_ONLY.contains(name)) { show(DIM + "/" + name + " gibt es nur in der App." + RESET); return; }
+                    boolean known = false;
+                    for (Map<String, Object> c : commands) if (name.equals(Json.s(c.get("name")))) known = true;
+                    if (!known) { show(RED + "Den Befehl „/" + name + "“ gibt es nicht. /hilfe zeigt alle." + RESET); return; }
+                    synchronized (L) { beginRun(); }
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("type", "run_command"); m.put("name", name); m.put("args", args); m.put("session", session);
+                    send(m);
+                }
+            }
+        }
+
+        // Ausgabe eines Befehls: Block ausblenden, Text drucken, Block wieder zeigen
+        static void show(String text) { show(text, true); }
+        static void show(String text, boolean draw) {
+            synchronized (L) {
+                if (Editor.blockShown) Editor.clearBlock();
+                if (!text.isEmpty()) Out.raw(text + "\n");
+                if (!busy && draw) Editor.drawBlock();
+            }
+        }
+
+        static String help() {
+            StringBuilder b = new StringBuilder(AMBER + BOLD + "Befehle" + RESET + "\n");
+            Set<String> shown = new HashSet<>();
+            for (var e : LOCAL.entrySet()) {
+                if (e.getValue().startsWith("wie ") || !shown.add(e.getValue())) continue;
+                b.append("  ").append(GOLD).append(String.format("%-12s", "/" + e.getKey())).append(RESET).append(DIM).append(e.getValue()).append(RESET).append("\n");
+            }
+            b.append("  ").append(GOLD).append(String.format("%-12s", "!befehl")).append(RESET).append(DIM).append("Shell-Befehl lokal ausführen").append(RESET).append("\n");
+            b.append(DIM + "Weitere Befehle und Skills des Daemons: /befehle, /skills." + RESET);
+            return b.toString();
+        }
+
+        static String listCommands(boolean skills) {
+            StringBuilder b = new StringBuilder(AMBER + BOLD + (skills ? "Skills" : "Befehle des Daemons") + RESET + "\n");
+            int n = 0;
+            for (Map<String, Object> c : commands) {
+                boolean isSkill = "skill".equals(Json.s(c.get("source")));
+                if (isSkill != skills) continue;
+                n++;
+                b.append("  ").append(GOLD).append(String.format("%-22s", "/" + Json.s(c.get("name")))).append(RESET).append(DIM).append(Out.clip(Json.s(c.get("description")), Math.max(20, width - 28))).append(RESET).append("\n");
+            }
+            if (n == 0) b.append(DIM + "  (keine)" + RESET + "\n");
+            return b.toString().stripTrailing();
+        }
+
+        static void modell(String args) {
+            if (args.isEmpty()) {
+                StringBuilder b = new StringBuilder(AMBER + BOLD + "Modelle" + RESET + DIM + "  (aktuell: " + model + ")" + RESET + "\n");
+                String group = null;
+                synchronized (L) {
+                    for (Map<String, Object> m : models) {
+                        String g = Json.s(m.get("group"));
+                        if (!g.equals(group)) { group = g; b.append("  ").append(GOLD).append(g.isEmpty() ? "Modelle" : g).append(RESET).append("\n"); }
+                        String id = Json.s(m.get("id"));
+                        b.append("    ").append(id.equals(model) ? AMBER + "★ " : "  ").append(TEXT).append(id).append(RESET).append("\n");
+                    }
+                    if (models.isEmpty()) b.append(DIM + "  (der Daemon hat keine Liste geschickt)" + RESET + "\n");
+                }
+                show(b.toString().stripTrailing()); return;
+            }
+            String pick = null; int hits = 0;
+            synchronized (L) {
+                for (Map<String, Object> m : models) { String id = Json.s(m.get("id")); if (id.equalsIgnoreCase(args)) { pick = id; hits = 1; break; } if (id.toLowerCase(Locale.ROOT).contains(args.toLowerCase(Locale.ROOT))) { pick = id; hits++; } }
+            }
+            if (hits == 0) { show(RED + "Kein Modell passt zu „" + args + "“. /modell zeigt die Liste." + RESET); return; }
+            if (hits > 1) { show(RED + "„" + args + "“ passt auf mehrere Modelle – bitte genauer." + RESET); return; }
+            Map<String, Object> st = new LinkedHashMap<>(); st.put("model", pick);
+            Map<String, Object> m = new LinkedHashMap<>(); m.put("type", "settings"); m.put("settings", st);
+            send(m);
+            synchronized (L) { model = pick; }
+            show(DIM + "Modell: " + RESET + AMBER + pick + RESET);
+        }
+
+        static void oeffnen(String args) {
+            if (args.isEmpty()) { show(RED + "Welchen Chat? /verlauf zeigt die Nummern." + RESET); return; }
+            String id = args;
+            synchronized (L) {
+                if (args.matches("\\d+")) {
+                    int i = Integer.parseInt(args) - 1;
+                    if (i < 0 || i >= sessions.size()) { Out.notice("Diese Nummer gibt es nicht. /verlauf zeigt die Liste.", RED); Editor.drawBlock(); return; }
+                    id = Json.s(sessions.get(i).get("id"));
+                }
+            }
+            send(Map.of("type", "open", "id", id));
+        }
+
+        static void printHistory() {
+            if (Editor.blockShown) Editor.clearBlock();
+            StringBuilder b = new StringBuilder(AMBER + BOLD + "Frühere Chats" + RESET + "\n");
+            int i = 0;
+            for (Map<String, Object> s : sessions) {
+                i++;
+                boolean active = Boolean.TRUE.equals(s.get("active")), running = Boolean.TRUE.equals(s.get("running"));
+                b.append("  ").append(DIM).append(String.format("%2d ", i)).append(RESET).append(active ? AMBER + "● " : "  ").append(TEXT)
+                    .append(Out.clip(Json.s(s.get("title")), Math.max(20, width - 14))).append(running ? DIM + "  (läuft)" : "").append(RESET).append("\n");
+                if (i >= 30) break;
+            }
+            if (sessions.isEmpty()) b.append(DIM + "  (keine)" + RESET + "\n");
+            b.append(DIM + "Öffnen mit /oeffnen <Nr>." + RESET + "\n");
+            Out.raw(b.toString());
+            if (!busy) Editor.drawBlock();
+        }
+
+        static void printMessages(List<?> l) {
+            if (Editor.blockShown) Editor.clearBlock();
+            Out.raw(DIM + "── Chat geöffnet ──" + RESET + "\n");
+            for (Object o : l) {
+                if (!(o instanceof Map<?, ?> m)) continue;
+                String role = Json.s(m.get("role")), text = Json.s(m.get("text"));
+                if (text.isBlank()) continue;
+                if ("user".equals(role)) Out.raw(AMBER + BOLD + "❯ " + NOBOLD + TEXT + text.strip() + RESET + "\n");
+                else {
+                    Out.resetRun(); Out.header(); Out.feed(text.strip()); Out.closeQuiet();
+                }
+            }
+            if (!busy) Editor.drawBlock();
+        }
+
+        // !befehl: lokal in der Shell ausführen (ohne Modell)
+        static void shell(String cmd) {
+            if (cmd.isEmpty()) return;
+            synchronized (L) { if (Editor.blockShown) Editor.clearBlock(); Out.raw(AMBER + BOLD + "! " + NOBOLD + TEXT + cmd + RESET + "\n"); }
+            StringBuilder res = new StringBuilder(); int code = -1;
+            try {
+                Process p = new ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null"))).start();
+                byte[] data = p.getInputStream().readAllBytes();
+                code = p.waitFor();
+                res.append(new String(data, StandardCharsets.UTF_8));
+            } catch (Exception e) { res.append(e.getMessage()); }
+            String t = res.toString().stripTrailing();
+            if (t.length() > 8000) t = t.substring(0, 8000) + "\n… (gekürzt)";
+            synchronized (L) {
+                if (!t.isEmpty()) Out.raw(DIM + t.replace("\n", "\r\n") + RESET + "\r\n");
+                if (code != 0) Out.raw(RED + "Beendet mit Code " + code + RESET + "\r\n");
+                Editor.drawBlock();
+            }
+        }
+    }
+
+    // ================================================================================================
+    // Terminal: rohe Eingabe über stty, Größe
+    // ================================================================================================
+    static final class Terminal {
+        static String saved;
+        static int cachedW = 100;
+        static String sh(String c) {
+            try {
+                Process p = new ProcessBuilder("sh", "-c", c).redirectInput(ProcessBuilder.Redirect.INHERIT).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                String s = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+                p.waitFor(); return s;
+            } catch (Exception e) { return ""; }
+        }
+        static void enterRaw() {
+            if (!tty) return;
+            saved = sh("stty -g < /dev/tty");
+            sh("stty -icanon -echo -isig -ixon min 1 time 0 < /dev/tty");
+            Out.raw("\033[?2004h"); // Einfügen als Block erkennen
+            width = width();
+        }
+        static void restore() {
+            if (!tty || saved == null) return;
+            Out.raw("\033[?2004l\033[0m\033[?25h");
+            sh("stty " + saved + " < /dev/tty");
+            saved = null;
+        }
+        static int width() {
+            String s = sh("stty size < /dev/tty");
+            String[] p = s.split("\\s+");
+            if (p.length == 2) try { cachedW = Math.max(20, Integer.parseInt(p[1])); } catch (NumberFormatException e) { /* alter Wert */ }
+            else try { cachedW = Integer.parseInt(System.getenv("COLUMNS")); } catch (Exception e) { /* alter Wert */ }
+            return cachedW;
+        }
+        static int widthCached() { return cachedW; }
+        static String cwd() { return System.getProperty("user.dir"); }
+        static String cwdShort() {
+            String c = cwd(), h = System.getProperty("user.home");
+            if (c.equals(h)) return "~";
+            if (c.startsWith(h + "/")) c = "~" + c.substring(h.length());
+            return c.length() > 28 ? "…" + c.substring(c.length() - 27) : c;
+        }
+    }
+
+    // ================================================================================================
+    // Hilfsklassen: Text, JSON
+    // ================================================================================================
+    static final class Text {
+        static String stripAnsi(String s) { return s.replaceAll("\033\\[[0-9;?]*[A-Za-z]|\0337|\0338", ""); }
+        static int cw(int cp) {
+            if (cp == 0 || cp < 32 || (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x200B && cp <= 0x200F) || cp == 0xFE0F || cp == 0x20E3) return 0;
+            if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) || (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF)
+                || (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD)) return 2;
+            return 1;
+        }
+        static int width(String s) { int w = 0; for (int i = 0; i < s.length(); ) { int cp = s.codePointAt(i); w += cw(cp); i += Character.charCount(cp); } return w; }
+    }
+
+    static final class Json {
+        final String s; int i;
+        Json(String s) { this.s = s; }
+        static Object parse(String s) { Json j = new Json(s); Object v = j.value(); return v; }
+        static String s(Object o) { return o == null ? "" : o instanceof Double d && d == Math.rint(d) ? String.valueOf(d.longValue()) : String.valueOf(o); }
+        void ws() { while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++; }
+        Object value() {
+            ws();
+            char c = s.charAt(i);
+            switch (c) {
+                case '{' -> { i++; Map<String, Object> m = new LinkedHashMap<>(); ws(); if (s.charAt(i) == '}') { i++; return m; }
+                    while (true) { ws(); String k = string(); ws(); i++; m.put(k, value()); ws(); if (s.charAt(i++) == '}') return m; } }
+                case '[' -> { i++; List<Object> l = new ArrayList<>(); ws(); if (s.charAt(i) == ']') { i++; return l; }
+                    while (true) { l.add(value()); ws(); if (s.charAt(i++) == ']') return l; } }
+                case '"' -> { return string(); }
+                case 't' -> { i += 4; return Boolean.TRUE; }
+                case 'f' -> { i += 5; return Boolean.FALSE; }
+                case 'n' -> { i += 4; return null; }
+                default -> { int st = i; while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) i++; return Double.parseDouble(s.substring(st, i)); }
+            }
+        }
+        String string() {
+            StringBuilder b = new StringBuilder(); i++;
+            while (true) {
+                char c = s.charAt(i++);
+                if (c == '"') return b.toString();
+                if (c != '\\') { b.append(c); continue; }
+                char e = s.charAt(i++);
+                switch (e) {
+                    case 'n' -> b.append('\n'); case 't' -> b.append('\t'); case 'r' -> b.append('\r'); case 'b' -> b.append('\b'); case 'f' -> b.append('\f');
+                    case 'u' -> { b.append((char) Integer.parseInt(s.substring(i, i + 4), 16)); i += 4; }
+                    default -> b.append(e);
+                }
+            }
+        }
+        static String write(Object o) {
+            StringBuilder b = new StringBuilder(); w(b, o); return b.toString();
+        }
+        static void w(StringBuilder b, Object o) {
+            if (o == null) b.append("null");
+            else if (o instanceof String t) { b.append('"'); for (char c : t.toCharArray()) switch (c) { case '"' -> b.append("\\\""); case '\\' -> b.append("\\\\"); case '\n' -> b.append("\\n"); case '\r' -> b.append("\\r"); case '\t' -> b.append("\\t"); default -> { if (c < 32) b.append(String.format("\\u%04x", (int) c)); else b.append(c); } } b.append('"'); }
+            else if (o instanceof Map<?, ?> m) { b.append('{'); boolean f = true; for (var e : m.entrySet()) { if (!f) b.append(','); f = false; w(b, String.valueOf(e.getKey())); b.append(':'); w(b, e.getValue()); } b.append('}'); }
+            else if (o instanceof List<?> l) { b.append('['); boolean f = true; for (Object x : l) { if (!f) b.append(','); f = false; w(b, x); } b.append(']'); }
+            else b.append(o);
+        }
+    }
+
+    // ================================================================================================
+    // Eigenprüfung: java cli/Jarvis.java --selftest
+    // ================================================================================================
+    static final class SelfTest {
+        static int fails;
+        static void eq(String name, Object a, Object b) { if (!Objects.equals(a, b)) { fails++; System.out.println("FEHLER " + name + ": " + a + " != " + b); } }
+        static void run() {
+            noColor();
+            eq("json-roundtrip", Json.write(Json.parse("{\"a\":[1,2,{\"b\":\"x\\ny\"}],\"c\":true,\"d\":null}")), "{\"a\":[1.0,2.0,{\"b\":\"x\\ny\"}],\"c\":true,\"d\":null}");
+            eq("json-unicode", ((Map<?, ?>) Json.parse("{\"t\":\"\\u00e4\\ud83d\\ude00\"}")).get("t"), "ä😀");
+            eq("json-s-zahl", Json.s(5.0), "5");
+            eq("breite-cjk", Text.width("a世b"), 4);
+            eq("breite-emoji", Text.width("😀"), 2);
+            eq("ansi", Text.stripAnsi("\033[1mfett\033[0m"), "fett");
+            eq("clip", Out.clip("abcdefghij", 5), "abcd…");
+            eq("kurzmodell", shortModel("opencode/deepseek-v4.1-flash:free"), "deepseek-v4.1-flash");
+            eq("versionsfeld", VERSION.isEmpty(), false);
+            System.out.println(fails == 0 ? "Eigenprüfung ok" : fails + " Fehler");
+            System.exit(fails == 0 ? 0 : 1);
+        }
+    }
+}
