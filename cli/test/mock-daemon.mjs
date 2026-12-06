@@ -1,5 +1,6 @@
 // Mock-jarvisd für die Java-CLI: bun cli/test/mock-daemon.mjs [--port 7792]
 // Spricht nur den Teil von /ui, den die CLI braucht (state, commands, chat → user/reasoning/tool/delta/done, stop, history, open).
+const log = m => console.log(JSON.stringify(m));
 const port = Number(process.argv[process.argv.indexOf("--port") + 1]) || 7792;
 const models = [{ id: "opencode/big-pickle", group: "Gratis" }, { id: "opencode/deepseek-v4.1-flash-free", group: "Gratis" }, { id: "claude/sonnet", group: "Claude Code" }];
 const commands = [
@@ -7,16 +8,34 @@ const commands = [
   { name: "modell", description: "Modell wählen", source: "builtin" }, { name: "computer", description: "Computer steuern", source: "function" },
   { name: "babysit", description: "PR beobachten", source: "skill" }, { name: "animate", description: "Animation bauen", source: "skill" },
 ];
-let model = models[0].id, timer = null;
+let model = models[0].id, timer = null, liveTimer = null;
+const sockets = new Set();
+const all = o => { for (const w of sockets) w.send(JSON.stringify(o)); };
+function liveScript() { // Live-Ablauf: Pegel, Zwischentext, Nutzersatz, Antwortsätze
+  let n = 0;
+  liveTimer = setInterval(() => {
+    n++;
+    all({ type: "speech", event: "level", mic: n > 20 && n < 50 ? 0.12 + 0.1 * Math.sin(n) ** 2 : 0.01, out: n > 90 && n < 140 ? 0.15 + 0.1 * Math.sin(n / 2) ** 2 : 0 });
+    if (n === 20) all({ type: "speech", event: "speech_start" });
+    if (n === 30) all({ type: "speech", event: "partial", text: "Wie wird" });
+    if (n === 40) all({ type: "speech", event: "partial", text: "Wie wird das Wetter morgen" });
+    if (n === 52) { all({ type: "speech", event: "final", text: "Wie wird das Wetter morgen?" }); all({ type: "user", text: "Wie wird das Wetter morgen?" }); all({ type: "reasoning", text: "…" }); }
+    if (n === 80) { all({ type: "delta", text: "Morgen wird es sonnig. Es bleiben etwa 18 Grad." }); all({ type: "spoken", text: "Morgen wird es sonnig." }); all({ type: "speech", event: "say_start" }); }
+    if (n === 110) all({ type: "spoken", text: "Es bleiben etwa 18 Grad." });
+    if (n === 140) { all({ type: "speech", event: "say_end" }); all({ type: "done" }); }
+  }, 100);
+}
 const reply = "Hier ist **fett**, `Code` und eine Liste:\n\n- erster Punkt mit einem sehr langen Satz, der umgebrochen werden muss, weil das Terminal nur begrenzt breit ist\n- zweiter Punkt\n\n# Überschrift\n\n```js\nconst x = 1;\n```\n\nFertig.";
 Bun.serve({
   port, hostname: "127.0.0.1",
   fetch(req, srv) { return srv.upgrade(req) ? undefined : new Response("ws", { status: 400 }); },
   websocket: {
-    open(ws) { ws.send(JSON.stringify({ type: "state", model, models, busy: false })); },
+    open(ws) { sockets.add(ws); ws.send(JSON.stringify({ type: "state", model, models, busy: false, speech: true, voice: "off" })); },
+    close(ws) { sockets.delete(ws); },
     message(ws, raw) {
       const m = JSON.parse(String(raw)), send = o => ws.send(JSON.stringify(o));
-      if (m.type === "commands") send({ type: "commands", items: commands });
+      if (m.type === "voice") { clearInterval(liveTimer); if (m.mode === "live") liveScript(); log(m); }
+      else if (m.type === "commands") send({ type: "commands", items: commands });
       else if (m.type === "history") send({ type: "history", sessions: [{ id: "ses_1", title: "Alter Chat", active: false }, { id: "ses_2", title: "Anderer Chat", running: false }] });
       else if (m.type === "open") send({ type: "messages", session: m.id, messages: [{ role: "user", text: "Hallo?" }, { role: "assistant", text: "Hallo zurück." }] });
       else if (m.type === "settings") { model = m.settings.model ?? model; send({ type: "state", model, models, busy: false }); }

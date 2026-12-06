@@ -13,6 +13,14 @@ cli/jarvis --url ws://127.0.0.1:7777/ui --no-color
 
 Die CLI spricht denselben WebSocket (`/ui`) wie die App. Sie startet keinen Daemon und speichert keine Schlüssel.
 
+## Knöpfe und Ansichten (Maus)
+Unter dem Eingabefeld stehen anklickbare Knöpfe: **● Live**, **+ Neu**, **▾ Modell**, **☰ Verlauf**, **? Hilfe**.
+- **Live** öffnet eine Vollbild-Ansicht wie die Live-Seite der App: Wellen (blau = Mikrofon, rosa = Ausgabe), Untertitel
+  (was du sagst, dann was Jarvis spricht) und die Knöpfe *Stumm schalten*, *Unterbrechen*, *Beenden* (auch Esc, Leertaste, I).
+  Nach dem Beenden steht das Gespräch im normalen Fenster. Das Sprachmodul läuft im Daemon, die CLI braucht kein Mikrofon.
+- **Modell**, **Verlauf**, **Hilfe** öffnen Auswahllisten: Klick oder Enter wählt, Mausrad/Pfeile blättern, Tippen filtert, Esc schließt.
+- Mit `/maus aus` lässt sich Text wieder wie gewohnt markieren (Mausberichte sind sonst im Terminal aktiv).
+
 ## Bedienung
 | Eingabe | Wirkung |
 |---|---|

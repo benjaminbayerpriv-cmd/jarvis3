@@ -10,6 +10,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 public class Jarvis {
     static final String VERSION = "0.1.0";
@@ -38,8 +39,8 @@ public class Jarvis {
     static String pendingEcho = null;
     static List<Map<String, Object>> models = new ArrayList<>(), commands = new ArrayList<>(), sessions = new ArrayList<>();
     static final CountDownLatch ready = new CountDownLatch(2); // state + commands
-    static boolean gotState, gotCommands, wantHistory;
-    static int width = 100;
+    static boolean gotState, gotCommands, wantHistory, speechUp = true, spokenReplies = true, dictating;
+    static int width = 100, height = 30;
     static String lastError = null;
     static final CountDownLatch finished = new CountDownLatch(1); // für -p
     static boolean oneShot, oneShotFailed;
@@ -165,11 +166,13 @@ public class Jarvis {
         Thread t = new Thread(() -> {
             int n = 0;
             while (true) {
-                try { Thread.sleep(120); } catch (InterruptedException e) { return; }
+                try { Thread.sleep(90); } catch (InterruptedException e) { return; }
                 synchronized (L) {
                     n++;
+                    if (Live.on) { if (n % 20 == 0) { width = Terminal.width(); } Live.render(); continue; }
+                    if (Picker.on) continue;
                     if (busy && !Out.respOpen && !oneShot) Out.spinner(SPIN[n % SPIN.length]);
-                    else if (!busy && Editor.blockShown && n % 8 == 0) {
+                    else if (!busy && Editor.blockShown && n % 11 == 0) {
                         int w = Terminal.width();
                         if (w != width) { width = w; Editor.clearBlock(); Editor.drawBlock(); }
                         else Editor.refreshStatus();
@@ -223,6 +226,8 @@ public class Jarvis {
                         String mo = Json.s(m.get("model"));
                         if (!mo.isEmpty()) model = mo;
                         if (m.get("models") instanceof List<?> l) { models = new ArrayList<>(); for (Object o : l) if (o instanceof Map<?, ?> mm) models.add((Map<String, Object>) mm); }
+                        speechUp = !Boolean.FALSE.equals(m.get("speech"));
+                        spokenReplies = !Boolean.FALSE.equals(m.get("spokenReplies"));
                         if (!gotState) { gotState = true; ready.countDown(); }
                         if (Editor.blockShown && !busy) Editor.refreshStatus();
                     }
@@ -235,6 +240,7 @@ public class Jarvis {
                     case "latency" -> { if (m.get("firstTokenMs") instanceof Number n) firstTokenMs = n.longValue(); }
                     case "user" -> {
                         String t = Json.s(m.get("text"));
+                        if (Live.on) { Live.heard(t); if (!busy) beginRun(); return; }
                         if (pendingEcho != null && pendingEcho.equals(t)) pendingEcho = null;
                         else if (!oneShot) { // eine andere Oberfläche hat geschrieben
                             if (Editor.blockShown) Editor.clearBlock();
@@ -243,7 +249,7 @@ public class Jarvis {
                         }
                     }
                     case "reasoning" -> { if (busy) reasoning = true; }
-                    case "delta" -> { if (busy) Out.text(Json.s(m.get("text"))); }
+                    case "delta" -> { if (busy) { if (Live.on) Live.delta(Json.s(m.get("text"))); else Out.text(Json.s(m.get("text"))); } }
                     case "tool" -> { if (busy) tool(m); }
                     case "notice" -> Out.notice(Json.s(m.get("text")), AMBER);
                     case "error" -> {
@@ -255,7 +261,7 @@ public class Jarvis {
                     case "history" -> {
                         sessions = new ArrayList<>();
                         if (m.get("sessions") instanceof List<?> l) for (Object o : l) if (o instanceof Map<?, ?> mm) sessions.add((Map<String, Object>) mm);
-                        if (wantHistory) { wantHistory = false; Commands.printHistory(); }
+                        if (wantHistory) { wantHistory = false; if (tty) Picker.sessions(); else Commands.printHistory(); }
                     }
                     case "messages" -> {
                         String id = Json.s(m.get("session"));
@@ -264,7 +270,10 @@ public class Jarvis {
                             Commands.printMessages(l);
                         }
                     }
-                    default -> { /* Frames, Sprach- und Einstellungsereignisse betreffen das Terminal nicht */ }
+                    case "speech" -> Live.speech(m);
+                    case "spoken" -> { if (Live.on) Live.spoken(Json.s(m.get("text"))); }
+                    case "live_unspoken" -> { if (Live.on) Live.unspoken(Json.s(m.get("text"))); }
+                    default -> { /* Frames und Einstellungsereignisse betreffen das Terminal nicht */ }
                 }
             }
         }
@@ -333,7 +342,7 @@ public class Jarvis {
         static int visible(String s) { return Text.width(Text.stripAnsi(s)); }
 
         static void spinner(String frame) {
-            if (oneShot || !outTty) return;
+            if (oneShot || !outTty || view()) return;
             long s = (System.nanoTime() - runStart) / 1_000_000_000L;
             String label = stopRequested ? "bricht ab" : reasoning ? "denkt nach" : "arbeitet";
             raw("\r\033[2K  " + AMBER + frame + " " + label + " …" + DIM + " " + s + "s · Strg+C bricht ab" + RESET);
@@ -341,14 +350,17 @@ public class Jarvis {
         }
         static void clearSpinner() { if (spinning) { raw("\r\033[2K"); spinning = false; } }
 
+        static boolean view() { return Live.on || Picker.on; }
         static void userEcho(String text) {
-            if (oneShot) return;
+            if (oneShot || view()) return;
             Editor.clearBlock();
             raw(AMBER + BOLD + "❯ " + NOBOLD + TEXT + text + RESET + "\n");
         }
 
         static void notice(String text, String c) {
             if (oneShot) { System.err.println(text); return; }
+            if (Live.on) { Live.notice = text; return; }
+            if (Picker.on) { Picker.deferred.add(text); return; }
             boolean redraw = Editor.blockShown;
             if (redraw) Editor.clearBlock();
             clearSpinner();
@@ -359,7 +371,7 @@ public class Jarvis {
         }
 
         static void toolLine(String body) {
-            if (oneShot) return;
+            if (oneShot || view()) return;
             clearSpinner();
             if (respOpen && col > 0) { flushWord(); raw("\n"); col = 0; atLineStart = true; }
             raw(DIMMER + "┊ " + RESET + body + "\n");
@@ -368,7 +380,7 @@ public class Jarvis {
 
         static void header() {
             respOpen = true;
-            if (oneShot) return;
+            if (oneShot || view()) return;
             clearSpinner();
             int w = cols();
             raw(BRONZE + "╭─ " + GOLD + BOLD + "✦ Jarvis " + NOBOLD + BRONZE + rule(w - 12) + RESET + "\n");
@@ -381,6 +393,7 @@ public class Jarvis {
             if (firstTokenMs < 0) firstTokenMs = (System.nanoTime() - runStart) / 1_000_000;
             if (!respOpen) header();
             sawText = true;
+            if (view()) return;
             if (oneShot || !outTty) { out.print(s); out.flush(); return; }
             feed(s);
             out.flush();
@@ -448,6 +461,7 @@ public class Jarvis {
         }
 
         static void endResponse(long ms, String problem) {
+            if (Live.on) { Live.turnDone(problem); return; }
             clearSpinner();
             if (oneShot || !outTty) {
                 if (respOpen && col >= 0) out.print("\n");
@@ -496,7 +510,7 @@ public class Jarvis {
             {"browser", "tab_open, tab_list, tab_adopt, tab_release, tab_close, navigate, wait, back"},
             {"sprache", "live, diktat"}};
         static final String[] TIPS = {
-            "Strg+C bricht die laufende Antwort ab.", "/modell wechselt das Modell, /verlauf öffnet alte Chats.",
+            "Unten rechts sind Knöpfe zum Anklicken: Live, Modell, Verlauf, Hilfe.", "Strg+C bricht die laufende Antwort ab, /live öffnet die Live-Ansicht.",
             "!befehl führt einen Shell-Befehl direkt aus.", "Tab vervollständigt /Befehle, Pfeil hoch holt frühere Eingaben.",
             "jarvis -p \"Frage\" gibt eine einzelne Antwort aus."};
 
@@ -581,21 +595,40 @@ public class Jarvis {
             try { Files.createDirectories(HFILE.getParent()); Files.write(HFILE, history.subList(Math.max(0, history.size() - 500), history.size()), StandardCharsets.UTF_8); } catch (IOException e) { /* ignorieren */ }
         }
 
+        static String chip(String label) { return color ? "\033[48;5;238m" + TEXT + " " + label + " " + RESET : "[" + label + "]"; }
         static String statusLine() {
-            int w = cols();
+            int w = cols(), T = w - 1; // letzte Spalte frei lassen, sonst bricht das Terminal um
+            zones.clear();
+            if (!connected) return " " + RED + "✗ nicht verbunden" + RESET;
             String left = " " + GOLD + "✦ " + RESET + AMBER + shortModel(model) + RESET + DIM
                 + (firstTokenMs >= 0 && lastRunMs >= 0 ? " · erstes Wort " + firstTokenMs + " ms" : "")
                 + " · Sitzung " + clock((System.currentTimeMillis() - sessionStart) / 1000) + " · " + Terminal.cwdShort() + RESET;
-            String right = DIM + "/ Befehle · ! Shell " + RESET;
-            int gap = (w - 1) - Out.visible(left) - Out.visible(right); // letzte Spalte frei lassen, sonst bricht das Terminal um
-            if (!connected) return " " + RED + "✗ nicht verbunden" + RESET;
-            return gap >= 2 ? left + " ".repeat(gap) + right : left;
+            int nb = BUTTONS.length;
+            while (nb > 0) { // so viele Knöpfe wie passen (von rechts weglassen)
+                int need = 0; for (int i = 0; i < nb; i++) need += Out.visible(chip(BUTTONS[i][1])) + 1;
+                if (need + 12 <= T) break;
+                nb--;
+            }
+            int rw = 0; for (int i = 0; i < nb; i++) rw += Out.visible(chip(BUTTONS[i][1])) + 1;
+            int leftMax = Math.max(0, T - rw - 1);
+            if (Out.visible(left) > leftMax) left = Out.clip(Text.stripAnsi(left), Math.max(0, leftMax));
+            StringBuilder b = new StringBuilder(left);
+            int x = Out.visible(left) + 1;               // 1-basierte Spalte, ab der der nächste Text steht
+            int gap = T - rw - Out.visible(left);
+            b.append(" ".repeat(Math.max(0, gap))); x += Math.max(0, gap);
+            for (int i = 0; i < nb; i++) {
+                String c = chip(BUTTONS[i][1]); int cw = Out.visible(c);
+                zones.add(new int[]{x, x + cw - 1, Integer.parseInt(BUTTONS[i][0])});
+                b.append(c).append(' '); x += cw + 1;
+            }
+            return b.toString();
         }
         static String hintLine() {
             String s = buf.toString();
             if (s.startsWith("/") && !s.contains(" ")) {
                 List<String> m = matches(s.substring(1));
                 if (!m.isEmpty()) {
+                    zones.clear();
                     StringBuilder b = new StringBuilder(" ");
                     int w = cols() - 2;
                     for (String n : m) { if (Out.visible(b.toString()) + n.length() + 4 > w) { b.append(DIM).append("…"); break; } b.append(AMBER).append("/").append(n).append(RESET).append("  "); }
@@ -621,6 +654,7 @@ public class Jarvis {
 
         // Block neu zeichnen; Cursor steht danach in der Eingabezeile
         static void drawBlock() {
+            if (Live.on || Picker.on) return;
             width = Terminal.widthCached();
             int w = cols();
             StringBuilder b = new StringBuilder();
@@ -632,13 +666,14 @@ public class Jarvis {
             blockShown = true;
             Out.raw(b.toString());
             redrawInput();
+            if (tty) Out.raw("\033[6n"); // Terminal meldet die Zeile des Eingabefeldes (für Klicks auf die Knöpfe)
         }
         static void clearBlock() {
-            if (!blockShown) return;
+            if (!blockShown || Live.on || Picker.on) return;
             Out.raw("\r\033[1A\033[J");
             blockShown = false;
         }
-        static void refreshStatus() { if (blockShown) Out.raw("\0337\033[2B\r\033[2K" + hintLine() + "\0338"); }
+        static void refreshStatus() { if (blockShown && !Live.on && !Picker.on) Out.raw("\0337\033[2B\r\033[2K" + hintLine() + "\0338"); }
 
         static int[] window() { // [start, end) der sichtbaren Zeichen
             int avail = cols() - 3;
@@ -673,93 +708,63 @@ public class Jarvis {
         }
 
         static void enter() {
-            String text;
-            synchronized (L) { text = buf.toString(); buf.setLength(0); cur = 0; hpos = -1; }
+            String text = buf.toString(); buf.setLength(0); cur = 0; hpos = -1;
             remember(text);
-            if (text.isBlank()) { synchronized (L) { redrawInput(); } return; }
-            if (text.strip().startsWith("/") || text.strip().startsWith("!")) { synchronized (L) { clearBlock(); Out.raw(AMBER + BOLD + "❯ " + NOBOLD + TEXT + text + RESET + "\n"); } submit(text); return; }
+            if (text.isBlank()) { redrawInput(); return; }
+            if (text.strip().startsWith("/") || text.strip().startsWith("!")) { clearBlock(); Out.raw(AMBER + BOLD + "❯ " + NOBOLD + TEXT + text + RESET + "\n"); }
             submit(text);
         }
 
-        static void loop() throws IOException {
-            loadHistory();
-            InputStream in = System.in;
-            while (true) {
-                int b = in.read();
-                if (b < 0) quit();
-                if (b == 0x1b) { escape(in); continue; }
-                synchronized (L) {
-                    if (busy) { if (b == 3) interrupt(); continue; }
-                    switch (b) {
-                        case 13, 10 -> { }
-                        case 3 -> { ctrlC(); continue; }
-                        case 4 -> { if (buf.length() == 0) { quit(); } else if (cur < buf.length()) { del(); } continue; }
-                        case 1 -> { cur = 0; redrawInput(); continue; }
-                        case 5 -> { cur = buf.length(); redrawInput(); continue; }
-                        case 11 -> { buf.setLength(cur); redrawInput(); continue; }
-                        case 21 -> { buf.delete(0, cur); cur = 0; redrawInput(); continue; }
-                        case 23 -> { int s = wordStart(); buf.delete(s, cur); cur = s; redrawInput(); continue; }
-                        case 12 -> { Out.raw("\033[2J\033[H"); blockShown = false; drawBlock(); continue; }
-                        case 9 -> { complete(); continue; }
-                        case 127, 8 -> { if (cur > 0) { int n = Character.charCount(buf.codePointBefore(cur)); buf.delete(cur - n, cur); cur -= n; hpos = -1; redrawInput(); } continue; }
-                        default -> { }
-                    }
-                }
-                if (b == 13 || b == 10) { enter(); continue; }
-                if (b < 32) continue;
-                String ch = readUtf8(in, b);
-                synchronized (L) { insert(ch); }
-            }
+        // ---------- Eingabe: Tastatur- und Mausereignisse ----------
+        record Ev(String k, String t, int b, int x, int y) {}
+        static Ev ev(String k) { return new Ev(k, "", 0, 0, 0); }
+        static int inputRow = 0;                         // Bildschirmzeile der Eingabe (per Cursor-Abfrage)
+        static final List<int[]> zones = new ArrayList<>(); // Knöpfe der Statuszeile: {x1, x2, id}
+
+        static Ev read(InputStream in) throws IOException {
+            int b = in.read();
+            if (b < 0) return ev("eof");
+            if (b == 0x1b) return readEsc(in);
+            return switch (b) {
+                case 13, 10 -> ev("enter"); case 9 -> ev("tab"); case 127, 8 -> ev("backspace");
+                case 1 -> ev("home"); case 5 -> ev("end"); case 3 -> ev("ctrl-c"); case 4 -> ev("ctrl-d");
+                case 11 -> ev("kill-end"); case 12 -> ev("clear"); case 21 -> ev("kill-start"); case 23 -> ev("kill-word");
+                default -> b < 32 ? ev("ignore") : new Ev("char", readUtf8(in, b), 0, 0, 0);
+            };
         }
 
-        static void del() { int n = Character.charCount(buf.codePointAt(cur)); buf.delete(cur, cur + n); redrawInput(); }
-        static int wordStart() { int i = cur; while (i > 0 && buf.charAt(i - 1) == ' ') i--; while (i > 0 && buf.charAt(i - 1) != ' ') i--; return i; }
-        static int wordEnd() { int i = cur; while (i < buf.length() && buf.charAt(i) == ' ') i++; while (i < buf.length() && buf.charAt(i) != ' ') i++; return i; }
-
-        static String readUtf8(InputStream in, int b) throws IOException {
-            int n = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : b >= 0xC0 ? 1 : 0;
-            byte[] bytes = new byte[n + 1]; bytes[0] = (byte) b;
-            for (int i = 1; i <= n; i++) bytes[i] = (byte) in.read();
-            return new String(bytes, StandardCharsets.UTF_8);
-        }
-
-        static void escape(InputStream in) throws IOException {
-            for (int i = 0; i < 10 && in.available() == 0; i++) try { Thread.sleep(3); } catch (InterruptedException e) { return; }
-            if (in.available() == 0) return; // einzelnes Esc
+        static Ev readEsc(InputStream in) throws IOException {
+            for (int i = 0; i < 10 && in.available() == 0; i++) try { Thread.sleep(3); } catch (InterruptedException e) { return ev("ignore"); }
+            if (in.available() == 0) return ev("esc");
             int c = in.read();
-            if (c == 'O') { int d = in.read(); synchronized (L) { if (!busy) { if (d == 'H') { cur = 0; redrawInput(); } else if (d == 'F') { cur = buf.length(); redrawInput(); } } } return; }
-            if (c != '[') {
-                synchronized (L) { if (!busy) { if (c == 'b') { cur = wordStart(); redrawInput(); } else if (c == 'f') { cur = wordEnd(); redrawInput(); } else if (c == 127) { int s = wordStart(); buf.delete(s, cur); cur = s; redrawInput(); } } }
-                return;
-            }
+            if (c == 'O') { int d = in.read(); return d == 'H' ? ev("home") : d == 'F' ? ev("end") : ev("ignore"); }
+            if (c != '[') return switch (c) { case 'b' -> ev("wordleft"); case 'f' -> ev("wordright"); case 127 -> ev("kill-word"); default -> ev("ignore"); };
             StringBuilder p = new StringBuilder(); int f;
             while (true) { f = in.read(); if (f < 0 || (f >= 0x40 && f <= 0x7e)) break; p.append((char) f); }
             String params = p.toString();
-            if (f == '~' && params.equals("200")) { paste(in); return; }
-            synchronized (L) {
-                if (busy) return;
-                boolean word = params.contains(";5") || params.contains(";3");
-                switch (f) {
-                    case 'D' -> { if (word) cur = wordStart(); else if (cur > 0) cur -= Character.charCount(buf.codePointBefore(cur)); redrawInput(); }
-                    case 'C' -> { if (word) cur = wordEnd(); else if (cur < buf.length()) cur += Character.charCount(buf.codePointAt(cur)); redrawInput(); }
-                    case 'A' -> { if (!history.isEmpty()) { if (hpos < 0) { draft = buf.toString(); hpos = history.size(); } if (hpos > 0) { hpos--; setBuf(history.get(hpos)); } } }
-                    case 'B' -> { if (hpos >= 0) { hpos++; if (hpos >= history.size()) { hpos = -1; setBuf(draft); } else setBuf(history.get(hpos)); } }
-                    case 'H' -> { cur = 0; redrawInput(); }
-                    case 'F' -> { cur = buf.length(); redrawInput(); }
-                    case '~' -> {
-                        switch (params) {
-                            case "3" -> { if (cur < buf.length()) del(); }
-                            case "1", "7" -> { cur = 0; redrawInput(); }
-                            case "4", "8" -> { cur = buf.length(); redrawInput(); }
-                            default -> { }
-                        }
-                    }
-                    default -> { }
-                }
+            if (f == '~' && params.equals("200")) return new Ev("paste", readPaste(in), 0, 0, 0);
+            if (params.startsWith("<") && (f == 'M' || f == 'm')) {   // SGR-Maus: Taste;Spalte;Zeile
+                String[] a = params.substring(1).split(";");
+                try { if (a.length == 3) return new Ev(f == 'M' ? "mouse" : "mouse-up", "", Integer.parseInt(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2])); }
+                catch (NumberFormatException e) { /* ignorieren */ }
+                return ev("ignore");
             }
+            if (f == 'R') {                                          // Antwort auf die Cursor-Abfrage: Zeile;Spalte
+                String[] a = params.split(";");
+                try { if (a.length == 2) return new Ev("dsr", "", 0, Integer.parseInt(a[1]), Integer.parseInt(a[0])); }
+                catch (NumberFormatException e) { /* ignorieren */ }
+                return ev("ignore");
+            }
+            boolean word = params.contains(";5") || params.contains(";3");
+            return switch (f) {
+                case 'D' -> ev(word ? "wordleft" : "left"); case 'C' -> ev(word ? "wordright" : "right");
+                case 'A' -> ev("up"); case 'B' -> ev("down"); case 'H' -> ev("home"); case 'F' -> ev("end");
+                case '~' -> switch (params) { case "3" -> ev("delete"); case "1", "7" -> ev("home"); case "4", "8" -> ev("end"); case "5" -> ev("pgup"); case "6" -> ev("pgdn"); default -> ev("ignore"); };
+                default -> ev("ignore");
+            };
         }
 
-        static void paste(InputStream in) throws IOException {
+        static String readPaste(InputStream in) throws IOException {
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             byte[] end = "\033[201~".getBytes(StandardCharsets.US_ASCII);
             while (true) {
@@ -768,9 +773,79 @@ public class Jarvis {
                 byte[] a = bo.toByteArray();
                 if (a.length >= end.length && Arrays.equals(Arrays.copyOfRange(a, a.length - end.length, a.length), end)) { bo.reset(); bo.write(a, 0, a.length - end.length); break; }
             }
-            String t = bo.toString(StandardCharsets.UTF_8).replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ').replace("\t", " ");
-            synchronized (L) { if (!busy) insert(t); }
+            return bo.toString(StandardCharsets.UTF_8).replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ').replace("\t", " ");
         }
+
+        static String readUtf8(InputStream in, int b) throws IOException {
+            int n = b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : b >= 0xC0 ? 1 : 0;
+            byte[] bytes = new byte[n + 1]; bytes[0] = (byte) b;
+            for (int i = 1; i <= n; i++) bytes[i] = (byte) in.read();
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+
+        static void loop() throws IOException {
+            loadHistory();
+            InputStream in = System.in;
+            while (true) {
+                Ev e = read(in);
+                if (e.k().equals("eof")) quit();
+                synchronized (L) {
+                    if (Live.on) Live.handle(e);
+                    else if (Picker.on) Picker.handle(e);
+                    else handle(e);
+                }
+            }
+        }
+
+        static void handle(Editor.Ev e) {
+            if (e.k().equals("dsr")) { inputRow = e.y(); return; }
+            if (busy) { if (e.k().equals("ctrl-c")) interrupt(); return; }
+            switch (e.k()) {
+                case "mouse" -> click(e);
+                case "enter" -> enter();
+                case "ctrl-c" -> ctrlC();
+                case "ctrl-d" -> { if (buf.length() == 0) quit(); else if (cur < buf.length()) del(); }
+                case "home" -> { cur = 0; redrawInput(); }
+                case "end" -> { cur = buf.length(); redrawInput(); }
+                case "kill-end" -> { buf.setLength(cur); redrawInput(); }
+                case "kill-start" -> { buf.delete(0, cur); cur = 0; redrawInput(); }
+                case "kill-word" -> { int st = wordStart(); buf.delete(st, cur); cur = st; redrawInput(); }
+                case "clear" -> { Out.raw("\033[2J\033[H"); blockShown = false; drawBlock(); }
+                case "tab" -> complete();
+                case "backspace" -> { if (cur > 0) { int n = Character.charCount(buf.codePointBefore(cur)); buf.delete(cur - n, cur); cur -= n; hpos = -1; redrawInput(); } }
+                case "delete" -> { if (cur < buf.length()) del(); }
+                case "left" -> { if (cur > 0) cur -= Character.charCount(buf.codePointBefore(cur)); redrawInput(); }
+                case "right" -> { if (cur < buf.length()) cur += Character.charCount(buf.codePointAt(cur)); redrawInput(); }
+                case "wordleft" -> { cur = wordStart(); redrawInput(); }
+                case "wordright" -> { cur = wordEnd(); redrawInput(); }
+                case "up" -> { if (!history.isEmpty()) { if (hpos < 0) { draft = buf.toString(); hpos = history.size(); } if (hpos > 0) { hpos--; setBuf(history.get(hpos)); } } }
+                case "down" -> { if (hpos >= 0) { hpos++; if (hpos >= history.size()) { hpos = -1; setBuf(draft); } else setBuf(history.get(hpos)); } }
+                case "paste", "char" -> insert(e.t());
+                default -> { }
+            }
+        }
+
+        // Klick auf einen Knopf der Statuszeile
+        static void click(Ev e) {
+            if ((e.b() & 3) != 0 || e.b() >= 32 || !blockShown || inputRow == 0) return;
+            if (e.y() != inputRow + 2) return;
+            for (int[] z : zones) if (e.x() >= z[0] && e.x() <= z[1]) { press(z[2]); return; }
+        }
+        static final String[][] BUTTONS = {{"0", "● Live"}, {"1", "+ Neu"}, {"2", "▾ Modell"}, {"3", "☰ Verlauf"}, {"4", "? Hilfe"}};
+        static void press(int id) {
+            switch (id) {
+                case 0 -> Live.open();
+                case 1 -> Commands.run("/neu");
+                case 2 -> Commands.run("/modell");
+                case 3 -> Commands.run("/verlauf");
+                case 4 -> Commands.run("/hilfe");
+                default -> { }
+            }
+        }
+
+        static void del() { int n = Character.charCount(buf.codePointAt(cur)); buf.delete(cur, cur + n); redrawInput(); }
+        static int wordStart() { int i = cur; while (i > 0 && buf.charAt(i - 1) == ' ') i--; while (i > 0 && buf.charAt(i - 1) != ' ') i--; return i; }
+        static int wordEnd() { int i = cur; while (i < buf.length() && buf.charAt(i) == ' ') i++; while (i < buf.length() && buf.charAt(i) != ' ') i++; return i; }
 
         static void ctrlC() {
             if (buf.length() > 0) { buf.setLength(0); cur = 0; redrawInput(); lastCtrlC = 0; return; }
@@ -805,7 +880,8 @@ public class Jarvis {
             LOCAL.put("verlauf", "Frühere Chats auflisten"); LOCAL.put("history", "wie /verlauf");
             LOCAL.put("oeffnen", "Chat öffnen: /oeffnen <Nr oder ID>"); LOCAL.put("open", "wie /oeffnen");
             LOCAL.put("befehle", "Alle Befehle des Daemons"); LOCAL.put("skills", "Verfügbare Skills");
-            LOCAL.put("live", "Sprachmodus an/aus"); LOCAL.put("diktat", "Diktieren an/aus");
+            LOCAL.put("live", "Live-Ansicht mit Sprache öffnen"); LOCAL.put("diktat", "Diktieren an/aus");
+            LOCAL.put("maus", "Maus an/aus (aus = Text markieren wie gewohnt)");
             LOCAL.put("beenden", "CLI beenden"); LOCAL.put("quit", "CLI beenden"); LOCAL.put("exit", "CLI beenden");
         }
         static final Set<String> APP_ONLY = Set.of("vorschau", "projekte", "einstellungen", "erweiterungen", "import");
@@ -815,7 +891,7 @@ public class Jarvis {
             String name = body.contains(" ") ? body.substring(0, body.indexOf(' ')) : body;
             String args = body.substring(name.length()).strip();
             switch (name.toLowerCase(Locale.ROOT)) {
-                case "hilfe", "help" -> show(help());
+                case "hilfe", "help" -> { if (tty) synchronized (L) { Picker.commands(false); } else show(help()); }
                 case "beenden", "quit", "exit" -> Editor.quit();
                 case "neu", "new" -> {
                     synchronized (L) { session = null; sessionTitle = ""; }
@@ -826,13 +902,19 @@ public class Jarvis {
                 case "modell", "model" -> modell(args);
                 case "verlauf", "history" -> { synchronized (L) { wantHistory = true; } send(Map.of("type", "history")); }
                 case "oeffnen", "open", "öffnen" -> oeffnen(args);
-                case "befehle" -> show(listCommands(false));
-                case "skills" -> show(listCommands(true));
-                case "live", "diktat" -> {
+                case "befehle" -> { if (tty) synchronized (L) { Picker.commands(false); } else show(listCommands(false)); }
+                case "skills" -> { if (tty) synchronized (L) { Picker.commands(true); } else show(listCommands(true)); }
+                case "maus" -> {
                     boolean off = args.equalsIgnoreCase("aus") || args.equalsIgnoreCase("off");
-                    String mode = off ? "off" : name.equalsIgnoreCase("live") ? "live" : "dictate";
-                    send(Map.of("type", "voice", "mode", mode));
-                    show(DIM + (off ? "Sprache aus." : "Sprachmodus „" + name + "“ angefordert.") + RESET);
+                    Out.raw(off ? "\033[?1000l\033[?1006l" : "\033[?1000h\033[?1006h");
+                    show(DIM + (off ? "Maus aus – Text lässt sich wie gewohnt markieren." : "Maus an – Knöpfe sind anklickbar.") + RESET);
+                }
+                case "live" -> { synchronized (L) { if (args.equalsIgnoreCase("aus") || args.equalsIgnoreCase("off")) Live.close(); else Live.open(); } }
+                case "diktat" -> {
+                    boolean off = dictating || args.equalsIgnoreCase("aus") || args.equalsIgnoreCase("off");
+                    dictating = !off;
+                    send(Map.of("type", "voice", "mode", off ? "off" : "dictate"));
+                    show(DIM + (off ? "Diktat aus." : "Diktat an – das Gesprochene landet im Eingabefeld.") + RESET);
                 }
                 default -> {
                     if (APP_ONLY.contains(name)) { show(DIM + "/" + name + " gibt es nur in der App." + RESET); return; }
@@ -882,7 +964,15 @@ public class Jarvis {
             return b.toString().stripTrailing();
         }
 
+        static void setModel(String pick) {
+            Map<String, Object> st = new LinkedHashMap<>(); st.put("model", pick);
+            Map<String, Object> m = new LinkedHashMap<>(); m.put("type", "settings"); m.put("settings", st);
+            send(m);
+            model = pick;
+            if (Editor.blockShown) Editor.refreshStatus();
+        }
         static void modell(String args) {
+            if (args.isEmpty() && tty) { synchronized (L) { Picker.models(); } return; }
             if (args.isEmpty()) {
                 StringBuilder b = new StringBuilder(AMBER + BOLD + "Modelle" + RESET + DIM + "  (aktuell: " + model + ")" + RESET + "\n");
                 String group = null;
@@ -976,6 +1066,361 @@ public class Jarvis {
         }
     }
 
+
+    // ================================================================================================
+    // Live-Ansicht (Vollbild wie die Live-Seite der App): Wellen, Untertitel, anklickbare Knöpfe
+    // ================================================================================================
+    static final class Live {
+        static boolean on, muted;
+        static String st = "listening";                // listening | hearing | thinking | speaking
+        static String caption = "", kind = "user", notice = null, userText = "";
+        static double micRaw, outRaw, micLvl, outLvl;
+        static final StringBuilder spokenText = new StringBuilder(), reply = new StringBuilder();
+        static final List<String[]> log = new ArrayList<>();      // {Nutzer, Antwort} für das Protokoll nach dem Beenden
+        static final List<int[]> zones = new ArrayList<>();       // {x1, x2, y1, y2, id}
+        static final int[] BLUE = {75, 69, 63, 61}, PINK = {211, 175, 139, 97};
+
+        static void open() {
+            if (on) return;
+            if (!connected) { Out.notice("Nicht verbunden.", RED); Editor.drawBlock(); return; }
+            if (!tty) return;
+            Editor.zones.clear();
+            on = true; muted = false; st = "listening"; caption = ""; kind = "user"; userText = ""; micLvl = outLvl = micRaw = outRaw = 0;
+            notice = speechUp ? null : "Das Sprachmodul startet gerade (ca. 30 s). Live beginnt, sobald es bereit ist.";
+            log.clear(); spokenText.setLength(0); reply.setLength(0);
+            width = Terminal.width();
+            Out.raw("\033[?1049h\033[?25l\033[2J");
+            send(Map.of("type", "voice", "mode", "live"));
+            render();
+        }
+
+        static void close() {
+            if (!on) return;
+            on = false;
+            send(Map.of("type", "voice", "mode", dictating ? "dictate" : "off"));
+            Out.raw("\033[?25h\033[?1049l");
+            Editor.clearBlock();
+            if (!log.isEmpty()) Out.raw(DIM + "── Live-Gespräch ──" + RESET + "\n");
+            for (String[] t : log) {
+                if (!t[0].isBlank()) Out.raw(AMBER + BOLD + "❯ " + NOBOLD + TEXT + t[0].strip() + RESET + "\n");
+                if (!t[1].isBlank()) { Out.resetRun(); Out.header(); Out.feed(t[1].strip()); Out.closeQuiet(); }
+            }
+            log.clear();
+            if (busy) { send(Map.of("type", "stop")); busy = false; stopRequested = false; Out.resetRun(); } // laufende Antwort beenden, Rest-Ereignisse ignorieren
+            Editor.drawBlock();
+        }
+
+        // ---- Ereignisse ----
+        static void heard(String text) { userText = text; caption = text; kind = "user"; st = "thinking"; reply.setLength(0); spokenText.setLength(0); }
+        static void delta(String t) {
+            reply.append(t);
+            if (!spokenReplies) { caption = tail(reply.toString(), 260); kind = "jarvis"; }
+        }
+        static void spoken(String sentence) {
+            if (sentence.isBlank()) return;
+            spokenText.append(sentence.strip()).append(' ');
+            caption = tail(spokenText.toString().strip(), 260); kind = "jarvis"; st = "speaking";
+        }
+        static void unspoken(String text) { caption = tail(text, 260); kind = "jarvis"; }
+        static void turnDone(String problem) {
+            if (!userText.isBlank() || reply.length() > 0) log.add(new String[]{userText, reply.toString()});
+            userText = ""; reply.setLength(0); spokenText.setLength(0);
+            if (!muted && !"speaking".equals(st)) st = "listening";
+            if (problem != null && !problem.equals("Abgebrochen.")) notice = problem;
+        }
+        static void speech(Map<String, Object> m) {
+            String ev = Json.s(m.get("event"));
+            if (ev.equals("ready")) { speechUp = true; if (on && notice != null && notice.startsWith("Das Sprachmodul")) notice = null; return; }
+            if (!on) { // Diktat: Gesprochenes ins Eingabefeld
+                if (dictating && ev.equals("final") && !busy && Editor.blockShown) { String t = Json.s(m.get("text")).strip(); if (!t.isEmpty()) Editor.insert(t + " "); }
+                return;
+            }
+            switch (ev) {
+                case "level" -> { if (m.get("mic") instanceof Number n) micRaw = Math.max(micRaw, n.doubleValue()); if (m.get("out") instanceof Number n) outRaw = Math.max(outRaw, n.doubleValue()); }
+                case "speech_start" -> { if (!"speaking".equals(st) && !"thinking".equals(st)) st = "hearing"; }
+                case "partial", "final" -> { String t = Json.s(m.get("text")).strip(); if (!t.isEmpty()) { caption = t; kind = "user"; if (!"speaking".equals(st)) st = "hearing"; } }
+                case "say_start" -> st = "speaking";
+                case "say_end" -> { st = "listening"; }
+                default -> { }
+            }
+        }
+        static String tail(String s, int n) {
+            if (s.length() <= n) return s;
+            String t = s.substring(s.length() - n); int sp = t.indexOf(' ');
+            return sp >= 0 && sp < 30 ? t.substring(sp + 1) : t;
+        }
+
+        // ---- Eingabe ----
+        static void handle(Editor.Ev e) {
+            switch (e.k()) {
+                case "esc", "ctrl-c" -> close();
+                case "char" -> { String c = e.t(); if (c.equalsIgnoreCase("q")) close(); else if (c.equals(" ") || c.equalsIgnoreCase("m")) mute(); else if (c.equalsIgnoreCase("i")) interrupt(); }
+                case "mouse" -> {
+                    if ((e.b() & 3) != 0 || e.b() >= 32) return;
+                    for (int[] z : zones) if (e.x() >= z[0] && e.x() <= z[1] && e.y() >= z[2] && e.y() <= z[3]) { press(z[4]); return; }
+                }
+                default -> { }
+            }
+        }
+        static void press(int id) { switch (id) { case 0 -> mute(); case 1 -> interrupt(); case 2 -> close(); default -> { } } }
+        static void mute() { muted = !muted; send(Map.of("type", "voice", "mode", muted ? "muted" : "live")); render(); }
+        static void interrupt() {
+            Map<String, Object> m = new LinkedHashMap<>(); m.put("type", "stop"); m.put("session", session); send(m);
+            st = "listening";
+        }
+
+        // ---- Zeichnen ----
+        static String center(String s, int W) { int v = Out.visible(s); return " ".repeat(Math.max(0, (W - 1 - v) / 2)) + s; }
+        static String fg(int c) { return color ? "\033[38;5;" + c + "m" : ""; }
+
+        static void render() {
+            int W = Math.max(40, width), H = Math.max(14, height);
+            double t = System.currentTimeMillis() / 1000.0;
+            micLvl = Math.max(micLvl * 0.82, micRaw); outLvl = Math.max(outLvl * 0.82, outRaw); micRaw = outRaw = 0;
+            String[] rows = new String[H]; Arrays.fill(rows, "");
+            String lhs = " " + GOLD + BOLD + "✦ Jarvis" + RESET + DIM + "  ·  Live" + RESET, rhs = DIM + shortModel(model) + " " + RESET;
+            rows[0] = lhs + " ".repeat(Math.max(1, W - 1 - Out.visible(lhs) - Out.visible(rhs))) + rhs;
+
+            boolean big = H >= 26;
+            int wh = big ? 9 : 5, capN = big ? 4 : 3, btnH = color ? 3 : 1;
+            int btnTop = H - 3 - btnH;                           // Zeile (0-basiert) der oberen Knopfkante
+            int content = 1 + 1 + wh + 1 + capN, mid = btnTop - 3 - 1;
+            int y = 1 + Math.max(0, (mid - content) / 2);
+
+            // Zustandszeile
+            String label, lc;
+            int spin = (int) (System.currentTimeMillis() / 100);
+            if (!speechUp) { label = "Sprachmodul startet …"; lc = AMBER; }
+            else if (muted) { label = "Stumm – ich höre nicht zu"; lc = DIM; }
+            else switch (st) {
+                case "hearing" -> { label = "● Ich höre dich"; lc = fg(75); }
+                case "thinking" -> { label = SPIN[spin % SPIN.length] + " Denke nach …"; lc = AMBER; }
+                case "speaking" -> { label = "● Jarvis spricht"; lc = fg(211); }
+                default -> { label = "● Ich höre zu …"; lc = fg(75); }
+            }
+            rows[y] = center(lc + BOLD + label + RESET, W);
+            y += 2;
+
+            // Wellen (Blau = Mikrofon, Rosa = Ausgabe), wie auf der Live-Seite
+            int C = Math.min(W - 8, 96), R = wh;
+            char[][] g = new char[R][C]; int[][] col = new int[R][C];
+            for (char[] r : g) Arrays.fill(r, ' ');
+            double idle = 0.10 + 0.03 * Math.sin(t * 1.7);
+            wave(g, col, Math.max(idle, Math.min(1, outLvl * 3)), PINK, 1.3, t * 1.0);
+            wave(g, col, muted ? idle * .5 : Math.max(idle, Math.min(1, micLvl * 3)), BLUE, 0, t * 1.1);
+            for (int r = 0; r < R; r++) {
+                StringBuilder b = new StringBuilder(" ".repeat(Math.max(0, (W - 1 - C) / 2))); int last = -1;
+                for (int x = 0; x < C; x++) {
+                    if (g[r][x] == ' ') { b.append(' '); continue; }
+                    if (color && col[r][x] != last) { b.append("\033[38;5;").append(col[r][x]).append('m'); last = col[r][x]; }
+                    b.append(g[r][x]);
+                }
+                rows[y + r] = b.append(RESET).toString();
+            }
+            y += R + 1;
+
+            // Untertitel
+            int cw = Math.min(W - 12, 72);
+            List<String> lines = wrap(caption.isEmpty() ? "" : caption, cw);
+            if (caption.isEmpty()) lines = List.of(DIM + (speechUp ? "Sprich einfach – ich höre zu." : "Gleich geht es los …") + RESET);
+            int from = Math.max(0, lines.size() - capN);
+            for (int i = from; i < lines.size() && y + (i - from) < btnTop - 3; i++) {
+                String ln = lines.get(i);
+                rows[y + i - from] = center(caption.isEmpty() ? ln : (kind.equals("jarvis") ? TEXT + BOLD : fg(111)) + ln + RESET, W);
+            }
+
+            // Hinweis und Knöpfe
+            if (notice != null) rows[btnTop - 2] = center(AMBER + Out.clip(notice, W - 8) + RESET, W);
+            zones.clear();
+            String[] names = {muted ? "Mikrofon an" : "Stumm schalten", "Unterbrechen", "Beenden"};
+            int[] bg = {muted ? 136 : 238, 238, 124}, fgc = {muted ? 16 : 252, 252, 255};
+            int total = 0; int[] wd = new int[3];
+            for (int i = 0; i < 3; i++) { wd[i] = Text.width(names[i]) + (color ? 6 : 4); total += wd[i]; }
+            total += 3 * 2;
+            int x = Math.max(1, (W - total) / 2 + 1);
+            StringBuilder[] bl = new StringBuilder[btnH];
+            for (int i = 0; i < btnH; i++) bl[i] = new StringBuilder(" ".repeat(x - 1));
+            for (int i = 0; i < 3; i++) {
+                for (int r = 0; r < btnH; r++) {
+                    String body;
+                    if (color) body = (r == btnH / 2) ? " ".repeat(3) + names[i] + " ".repeat(3) : " ".repeat(wd[i]);
+                    else body = "[ " + names[i] + " ]";
+                    bl[r].append(color ? "\033[48;5;" + bg[i] + ";38;5;" + fgc[i] + ";1m" + body + RESET : body).append("  ");
+                }
+                zones.add(new int[]{x, x + wd[i] - 1, btnTop + 1, btnTop + btnH, i});
+                x += wd[i] + 2;
+            }
+            for (int r = 0; r < btnH; r++) rows[btnTop + r] = bl[r].toString();
+            rows[H - 2] = center(DIM + "Esc beendet · Leertaste stumm · I unterbricht · oder die Knöpfe anklicken" + RESET, W);
+
+            StringBuilder out2 = new StringBuilder("\033[H");
+            for (int i = 0; i < H; i++) { out2.append(rows[i]).append("\033[K"); if (i < H - 1) out2.append('\n'); }
+            Out.raw(out2.toString());
+        }
+
+        static final double[][] WAVES = {{1.1, 1.0, 1.0}, {1.7, -1.3, .72}, {2.6, 1.8, .5}, {0.8, -.7, .85}}; // Frequenz, Tempo, Anteil
+        static void wave(char[][] g, int[][] col, double amp, int[] colors, double shift, double t) {
+            int R = g.length, C = g[0].length;
+            for (int k = WAVES.length - 1; k >= 0; k--) {
+                double[] w = WAVES[k];
+                for (int x = 0; x < C; x++) {
+                    double u = x / (double) (C - 1), env = Math.pow(Math.sin(Math.PI * u), 1.6);
+                    double yv = Math.sin(u * Math.PI * 2 * w[0] * 1.5 + t * w[1] + shift) * env * w[2] * amp;
+                    double center = (2 * R - 1) / 2.0;
+                    int sub = (int) Math.round(center - yv * center);
+                    sub = Math.max(0, Math.min(2 * R - 1, sub));
+                    g[sub / 2][x] = sub % 2 == 0 ? '▀' : '▄';
+                    col[sub / 2][x] = colors[k];
+                }
+            }
+        }
+        static List<String> wrap(String s, int w) {
+            List<String> res = new ArrayList<>(); StringBuilder cur = new StringBuilder();
+            for (String word : s.split("\\s+")) {
+                if (word.isEmpty()) continue;
+                if (cur.length() > 0 && Text.width(cur + " " + word) > w) { res.add(cur.toString()); cur = new StringBuilder(); }
+                if (cur.length() > 0) cur.append(' ');
+                cur.append(word);
+            }
+            if (cur.length() > 0) res.add(cur.toString());
+            return res;
+        }
+    }
+
+    // ================================================================================================
+    // Auswahlliste (Vollbild): Modelle, Chats, Befehle – mit Maus, Pfeiltasten und Tippen zum Filtern
+    // ================================================================================================
+    static final class Picker {
+        static boolean on;
+        static String title = "", hint = "";
+        static List<String[]> items = new ArrayList<>();      // {Text, Zusatz, Wert}
+        static Consumer<String> action;
+        static String filter = "";
+        static int sel, top;
+        static final List<String> deferred = new ArrayList<>();
+        static int listTop = 3, listRows = 10;
+
+        static void open(String t, List<String[]> its, int pre, Consumer<String> act) {
+            if (on || Live.on) return;
+            title = t; items = its; action = act; filter = ""; sel = Math.max(0, pre); top = 0;
+            width = Terminal.width();
+            Editor.zones.clear();
+            on = true;
+            Out.raw("\033[?1049h\033[?25l\033[2J");
+            render();
+        }
+        static void close() {
+            if (!on) return;
+            on = false;
+            Out.raw("\033[?25h\033[?1049l");
+            Editor.clearBlock();
+            for (String d : deferred) Out.raw(AMBER + "ⓘ " + d + RESET + "\n");
+            deferred.clear();
+            Editor.drawBlock();
+        }
+        static List<String[]> shown() {
+            if (filter.isEmpty()) return items;
+            String f = filter.toLowerCase(Locale.ROOT); List<String[]> r = new ArrayList<>();
+            for (String[] it : items) if ((it[0] + " " + it[1]).toLowerCase(Locale.ROOT).contains(f)) r.add(it);
+            return r;
+        }
+        static void choose() {
+            List<String[]> l = shown();
+            if (sel < 0 || sel >= l.size()) return;
+            String v = l.get(sel)[2]; Consumer<String> a = action;
+            close();
+            a.accept(v);
+        }
+        static void move(int d) { int n = shown().size(); if (n == 0) return; sel = Math.max(0, Math.min(n - 1, sel + d)); scroll(); render(); }
+        static void scroll() { if (sel < top) top = sel; if (sel >= top + listRows) top = sel - listRows + 1; }
+
+        static void handle(Editor.Ev e) {
+            switch (e.k()) {
+                case "esc", "ctrl-c" -> close();
+                case "enter" -> choose();
+                case "up" -> move(-1);
+                case "down" -> move(1);
+                case "pgup" -> move(-listRows);
+                case "pgdn" -> move(listRows);
+                case "home" -> { sel = 0; scroll(); render(); }
+                case "end" -> { sel = Math.max(0, shown().size() - 1); scroll(); render(); }
+                case "backspace" -> { if (!filter.isEmpty()) { filter = filter.substring(0, filter.length() - 1); sel = 0; top = 0; render(); } }
+                case "char" -> { filter += e.t(); sel = 0; top = 0; render(); }
+                case "mouse" -> {
+                    int b = e.b();
+                    if (b == 64) { move(-3); return; }
+                    if (b == 65) { move(3); return; }
+                    if ((b & 3) != 0 || b >= 32) return;
+                    int idx = top + (e.y() - 1 - listTop);
+                    if (e.y() - 1 >= listTop && e.y() - 1 < listTop + listRows && idx < shown().size()) { sel = idx; choose(); }
+                    else if (e.y() == height) close(); // Fußzeile = Schließen
+                }
+                default -> { }
+            }
+        }
+
+        static void render() {
+            int W = Math.max(40, width), H = Math.max(10, height);
+            listRows = Math.max(3, H - listTop - 3);
+            scroll();
+            List<String[]> l = shown();
+            String[] rows = new String[H]; Arrays.fill(rows, "");
+            String lhs = " " + GOLD + BOLD + "✦ " + title + RESET, rhs = DIM + l.size() + " Einträge " + RESET;
+            rows[0] = lhs + " ".repeat(Math.max(1, W - 1 - Out.visible(lhs) - Out.visible(rhs))) + rhs;
+            rows[1] = " " + DIMMER + Out.rule(W - 2) + RESET;
+            rows[2] = " " + AMBER + "Suche: " + RESET + TEXT + filter + RESET + (color ? "\033[7m \033[27m" : "_");
+            for (int i = 0; i < listRows; i++) {
+                int idx = top + i;
+                if (idx >= l.size()) break;
+                String[] it = l.get(idx);
+                boolean cur = idx == sel;
+                String text = " " + (cur ? "❯ " : "  ") + it[0];
+                String line = text + (it[1].isEmpty() ? "" : "  " + it[1]);
+                line = Out.clip(line, W - 2);
+                String padded = line + " ".repeat(Math.max(0, W - 1 - Out.visible(line)));
+                rows[listTop + i] = cur ? (color ? "\033[48;5;237m" + AMBER + BOLD + padded + RESET : padded)
+                    : TEXT + Out.clip(" " + "  " + it[0], W - 2) + RESET + (it[1].isEmpty() ? "" : DIM + "  " + Out.clip(it[1], Math.max(4, W - 8 - Out.visible(it[0]))) + RESET);
+            }
+            if (l.isEmpty()) rows[listTop] = DIM + "  Nichts gefunden." + RESET;
+            rows[H - 1] = " " + DIM + "Klick oder Enter wählt · Pfeile/Mausrad blättern · Tippen filtert · Esc schließt" + RESET;
+            StringBuilder o = new StringBuilder("\033[H");
+            for (int i = 0; i < H; i++) { o.append(rows[i]).append("\033[K"); if (i < H - 1) o.append('\n'); }
+            Out.raw(o.toString());
+        }
+
+        static void models() {
+            List<String[]> it = new ArrayList<>(); int pre = 0;
+            for (Map<String, Object> m : models) {
+                String id = Json.s(m.get("id"));
+                if (id.equals(model)) pre = it.size();
+                it.add(new String[]{(id.equals(model) ? "★ " : "") + id, Json.s(m.get("group")) + (Boolean.TRUE.equals(m.get("vision")) ? " · sieht Bilder" : ""), id});
+            }
+            if (it.isEmpty()) { Out.notice("Der Daemon hat keine Modellliste geschickt.", RED); Editor.drawBlock(); return; }
+            open("Modell wählen", it, pre, id -> Commands.setModel(id));
+        }
+        static void sessions() {
+            List<String[]> it = new ArrayList<>();
+            it.add(new String[]{"+ Neuer Chat", "", "\0neu"});
+            for (Map<String, Object> s : sessions) {
+                boolean active = Boolean.TRUE.equals(s.get("active")), running = Boolean.TRUE.equals(s.get("running"));
+                it.add(new String[]{(active ? "● " : "") + Json.s(s.get("title")), running ? "läuft" : "", Json.s(s.get("id"))});
+            }
+            open("Frühere Chats", it, 0, id -> { if (id.equals("\0neu")) Commands.run("/neu"); else send(Map.of("type", "open", "id", id)); });
+        }
+        static void commands(boolean skillsOnly) {
+            List<String[]> it = new ArrayList<>(); Set<String> seen = new HashSet<>();
+            Set<String> seenDesc = new HashSet<>();
+            if (!skillsOnly) for (var e : Commands.LOCAL.entrySet()) if (!e.getValue().startsWith("wie ") && seenDesc.add(e.getValue()) && seen.add(e.getKey())) it.add(new String[]{"/" + e.getKey(), e.getValue(), e.getKey()});
+            for (Map<String, Object> c : commands) {
+                String n = Json.s(c.get("name")); boolean sk = "skill".equals(Json.s(c.get("source")));
+                if (skillsOnly != sk && skillsOnly) continue;
+                if (!seen.add(n)) continue;
+                it.add(new String[]{"/" + n, Out.clip(Json.s(c.get("description")), 90), n});
+            }
+            open(skillsOnly ? "Skills" : "Befehle und Skills", it, 0, name -> { Editor.setBuf("/" + name + " "); });
+        }
+    }
+
     // ================================================================================================
     // Terminal: rohe Eingabe über stty, Größe
     // ================================================================================================
@@ -993,19 +1438,19 @@ public class Jarvis {
             if (!tty) return;
             saved = sh("stty -g < /dev/tty");
             sh("stty -icanon -echo -isig -ixon min 1 time 0 < /dev/tty");
-            Out.raw("\033[?2004h"); // Einfügen als Block erkennen
+            Out.raw("\033[?2004h\033[?1000h\033[?1006h"); // Einfügen als Block, Mausklicks (SGR) erkennen
             width = width();
         }
         static void restore() {
             if (!tty || saved == null) return;
-            Out.raw("\033[?2004l\033[0m\033[?25h");
+            Out.raw("\033[?1000l\033[?1006l\033[?2004l\033[?1049l\033[0m\033[?25h");
             sh("stty " + saved + " < /dev/tty");
             saved = null;
         }
         static int width() {
             String s = sh("stty size < /dev/tty");
             String[] p = s.split("\\s+");
-            if (p.length == 2) try { cachedW = Math.max(20, Integer.parseInt(p[1])); } catch (NumberFormatException e) { /* alter Wert */ }
+            if (p.length == 2) try { cachedW = Math.max(20, Integer.parseInt(p[1])); height = Math.max(8, Integer.parseInt(p[0])); } catch (NumberFormatException e) { /* alter Wert */ }
             else try { cachedW = Integer.parseInt(System.getenv("COLUMNS")); } catch (Exception e) { /* alter Wert */ }
             return cachedW;
         }
