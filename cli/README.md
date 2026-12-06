@@ -34,3 +34,8 @@ java cli/Jarvis.java --selftest          # JSON, Textbreite, Kürzen
 bun cli/test/mock-daemon.mjs &           # Mock-Daemon auf Port 7792
 cli/jarvis --url ws://127.0.0.1:7792/ui -p "Hallo"
 ```
+
+## Mit der Desktop-Hülle
+Startet die App („alles öffnen“), öffnet sie zusätzlich ein Terminal mit der CLI, sobald `jarvisd` antwortet
+(macOS: Terminal.app, Windows: neues `cmd`-Fenster; braucht Java im PATH). Abschalten mit `JARVIS_CLI_TERMINAL=0`.
+Ohne Repo-Checkout (`JARVIS_REPO`) oder ohne `cli/Jarvis.java` passiert nichts.
