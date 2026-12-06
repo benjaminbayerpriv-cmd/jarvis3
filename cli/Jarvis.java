@@ -1173,90 +1173,136 @@ public class Jarvis {
         static String center(String s, int W) { int v = Out.visible(s); return " ".repeat(Math.max(0, (W - 1 - v) / 2)) + s; }
         static String fg(int c) { return color ? "\033[38;5;" + c + "m" : ""; }
 
+        // Zeichenraster: Hintergrund, Vordergrund, Zeichen pro Zelle (bg/fg = -1: Standard)
+        static int[][] gbg, gfg; static char[][] gch;
+        static void put(int row, int x, String s, int fgc, int bgc, boolean bold) {
+            if (row < 0 || row >= gch.length) return;
+            for (int i = 0; i < s.length(); ) {
+                int cp = s.codePointAt(i); i += Character.charCount(cp);
+                int w = Text.cw(cp);
+                if (x < 0 || x + w > gch[row].length) { x += w; continue; }
+                gch[row][x] = (char) cp; gfg[row][x] = fgc | (bold ? 1 << 20 : 0);
+                if (bgc >= 0) gbg[row][x] = bgc;
+                if (w == 2) { gch[row][x + 1] = '\0'; if (bgc >= 0) gbg[row][x + 1] = bgc; }
+                x += w;
+            }
+        }
+        static void putC(int row, String s, int fgc, boolean bold) { put(row, Math.max(0, (gch[0].length - Text.width(s)) / 2), s, fgc, -1, bold); }
+        static final int[] GLOW = {234, 235, 53, 89, 90, 125, 132, 169};
+
         static void render() {
             int W = Math.max(40, width), H = Math.max(14, height);
             double t = System.currentTimeMillis() / 1000.0;
             micLvl = Math.max(micLvl * 0.82, micRaw); outLvl = Math.max(outLvl * 0.82, outRaw); micRaw = outRaw = 0;
-            String[] rows = new String[H]; Arrays.fill(rows, "");
-            String lhs = " " + GOLD + BOLD + "✦ Jarvis" + RESET + DIM + "  ·  Live" + RESET, rhs = DIM + shortModel(model) + " " + RESET;
-            rows[0] = lhs + " ".repeat(Math.max(1, W - 1 - Out.visible(lhs) - Out.visible(rhs))) + rhs;
+            gbg = new int[H][W]; gfg = new int[H][W]; gch = new char[H][W];
+            for (int r = 0; r < H; r++) { Arrays.fill(gbg[r], -1); Arrays.fill(gfg[r], -1); Arrays.fill(gch[r], ' '); }
 
-            boolean big = H >= 26;
-            int wh = big ? 9 : 5, capN = big ? 4 : 3, btnH = color ? 3 : 1;
-            int btnTop = H - 3 - btnH;                           // Zeile (0-basiert) der oberen Knopfkante
-            int content = 1 + 1 + wh + 1 + capN, mid = btnTop - 3 - 1;
-            int y = 1 + Math.max(0, (mid - content) / 2);
+            // Leuchten von unten (blau = Mikrofon, rosa = Ausgabe), wie auf der Live-Seite
+            if (color) {
+                double lvl = Math.min(1, Math.max(muted ? 0 : micLvl, outLvl) * 3);
+                double base = 0.38 + 0.04 * Math.sin(t * 1.3), height1 = Math.min(0.85, base + lvl * 0.4) * H;
+                boolean pink = st.equals("speaking") || outLvl > micLvl;
+                for (int r = 0; r < H; r++) {
+                    double up = (H - 1 - r);                              // Abstand vom unteren Rand
+                    for (int x = 0; x < W; x++) {
+                        double dx = (x - W / 2.0) / (W / 2.0);
+                        double wob = 1 + 0.12 * Math.sin(t * 1.1 + x * 0.09) + 0.08 * Math.sin(t * 0.7 - x * 0.17);
+                        double reach = height1 * wob * (1 - 0.45 * dx * dx);
+                        double v = 1 - up / Math.max(1, reach);
+                        if (v <= 0) continue;
+                        int idx = (int) Math.min(GLOW.length - 1, Math.round(v * (GLOW.length - 1) * (muted ? 0.45 : 1)));
+                        int c = GLOW[idx];
+                        if (!pink && !muted && idx >= 2) c = new int[]{17, 18, 19, 24, 25, 61, 68, 75}[idx];   // kühle Variante
+                        gbg[r][x] = c;
+                    }
+                }
+            }
 
-            // Zustandszeile
-            String label, lc;
-            int spin = (int) (System.currentTimeMillis() / 100);
-            if (!speechUp) { label = "Sprachmodul startet …"; lc = AMBER; }
-            else if (muted) { label = "Stumm – ich höre nicht zu"; lc = DIM; }
+            // Kopf: Modell links, "● Live"-Pille oben in der Mitte
+            put(0, 1, "✦ Jarvis", 214, -1, true);
+            String mdl = shortModel(model); put(0, W - 1 - Text.width(mdl), mdl, 245, -1, false);
+            boolean dotOn = ((int) (t * 1.6)) % 2 == 0;
+            String pill = "  ● Live  ", pl = " ";
+            int px = (W - Text.width(pill)) / 2;
+            put(1, px, " ".repeat(Text.width(pill)), 255, 236, false);
+            put(1, px, pill, 252, 236, false);
+            put(1, px + 2, "●", dotOn ? 211 : 132, 236, false);
+
+            // Untertitel groß in der Mitte
+            int btnH = color ? 3 : 1;
+            int btnTop = H - 4 - btnH;                                  // obere Kante der Knöpfe
+            int capN = H >= 26 ? 4 : 3;
+            int cw = Math.min(W - 12, 64);
+            String state;
+            if (!speechUp) state = "Sprachmodul startet …";
+            else if (muted) state = "Stumm – ich höre nicht zu";
             else switch (st) {
-                case "hearing" -> { label = "● Ich höre dich"; lc = fg(75); }
-                case "thinking" -> { label = SPIN[spin % SPIN.length] + " Denke nach …"; lc = AMBER; }
-                case "speaking" -> { label = "● Jarvis spricht"; lc = fg(211); }
-                default -> { label = "● Ich höre zu …"; lc = fg(75); }
+                case "hearing" -> state = "Ich höre dich …";
+                case "thinking" -> state = SPIN[(int) (System.currentTimeMillis() / 100) % SPIN.length] + " Denke nach …";
+                case "speaking" -> state = "Jarvis spricht";
+                default -> state = "Ich höre zu …";
             }
-            rows[y] = center(lc + BOLD + label + RESET, W);
-            y += 2;
-
-            // Wellen (Blau = Mikrofon, Rosa = Ausgabe), wie auf der Live-Seite
-            int C = Math.min(W - 8, 96), R = wh;
-            char[][] g = new char[R][C]; int[][] col = new int[R][C];
-            for (char[] r : g) Arrays.fill(r, ' ');
-            double idle = 0.10 + 0.03 * Math.sin(t * 1.7);
-            wave(g, col, Math.max(idle, Math.min(1, outLvl * 3)), PINK, 1.3, t * 1.0);
-            wave(g, col, muted ? idle * .5 : Math.max(idle, Math.min(1, micLvl * 3)), BLUE, 0, t * 1.1);
-            for (int r = 0; r < R; r++) {
-                StringBuilder b = new StringBuilder(" ".repeat(Math.max(0, (W - 1 - C) / 2))); int last = -1;
-                for (int x = 0; x < C; x++) {
-                    if (g[r][x] == ' ') { b.append(' '); continue; }
-                    if (color && col[r][x] != last) { b.append("\033[38;5;").append(col[r][x]).append('m'); last = col[r][x]; }
-                    b.append(g[r][x]);
-                }
-                rows[y + r] = b.append(RESET).toString();
+            List<String> lines = caption.isEmpty() ? List.of(state) : wrap(caption, cw);
+            int from = Math.max(0, lines.size() - capN), n = lines.size() - from;
+            int top = Math.max(3, (btnTop - 3 - n) / 2 + 1);
+            for (int i = 0; i < n; i++) {
+                String ln = lines.get(from + i);
+                int c = caption.isEmpty() ? 250 : (kind.equals("jarvis") ? 255 : 146);
+                putC(top + i, ln, c, !caption.isEmpty() && kind.equals("jarvis"));
             }
-            y += R + 1;
+            if (!caption.isEmpty()) putC(top + n + 1, state, 244, false);
+            if (notice != null) putC(btnTop - 2, Out.clip(notice, W - 8), 214, false);
 
-            // Untertitel
-            int cw = Math.min(W - 12, 72);
-            List<String> lines = wrap(caption.isEmpty() ? "" : caption, cw);
-            if (caption.isEmpty()) lines = List.of(DIM + (speechUp ? "Sprich einfach – ich höre zu." : "Gleich geht es los …") + RESET);
-            int from = Math.max(0, lines.size() - capN);
-            for (int i = from; i < lines.size() && y + (i - from) < btnTop - 3; i++) {
-                String ln = lines.get(i);
-                rows[y + i - from] = center(caption.isEmpty() ? ln : (kind.equals("jarvis") ? TEXT + BOLD : fg(111)) + ln + RESET, W);
-            }
-
-            // Hinweis und Knöpfe
-            if (notice != null) rows[btnTop - 2] = center(AMBER + Out.clip(notice, W - 8) + RESET, W);
+            // Runde Knöpfe: Mikrofon, Unterbrechen, Beenden
             zones.clear();
-            String[] names = {muted ? "Mikrofon an" : "Stumm schalten", "Unterbrechen", "Beenden"};
+            String[] icon = {muted ? "🎙" : "●", "❚❚", "✕"};
+            String[] names = {muted ? "Mikrofon an" : "Stumm", "Unterbrechen", "Beenden"};
             int[] bg = {muted ? 136 : 238, 238, 124}, fgc = {muted ? 16 : 252, 252, 255};
-            int total = 0; int[] wd = new int[3];
-            for (int i = 0; i < 3; i++) { wd[i] = Text.width(names[i]) + (color ? 6 : 4); total += wd[i]; }
-            total += 3 * 2;
-            int x = Math.max(1, (W - total) / 2 + 1);
-            StringBuilder[] bl = new StringBuilder[btnH];
-            for (int i = 0; i < btnH; i++) bl[i] = new StringBuilder(" ".repeat(x - 1));
+            int bw = color ? 9 : 0, gap = 3;
+            int total = 3 * Math.max(bw, 14) + 2 * gap;
+            int slot = Math.max(bw, 14), x0 = Math.max(1, (W - total) / 2);
             for (int i = 0; i < 3; i++) {
-                for (int r = 0; r < btnH; r++) {
-                    String body;
-                    if (color) body = (r == btnH / 2) ? " ".repeat(3) + names[i] + " ".repeat(3) : " ".repeat(wd[i]);
-                    else body = "[ " + names[i] + " ]";
-                    bl[r].append(color ? "\033[48;5;" + bg[i] + ";38;5;" + fgc[i] + ";1m" + body + RESET : body).append("  ");
+                int bx = x0 + i * (slot + gap) + (slot - bw) / 2;
+                if (color) {
+                    put(btnTop, bx + 1, " ".repeat(bw - 2), bg[i], bg[i], false);
+                    put(btnTop, bx, "▄", bg[i], -1, false); put(btnTop, bx + bw - 1, "▄", bg[i], -1, false);
+                    put(btnTop + 1, bx, " ".repeat(bw), fgc[i], bg[i], true);
+                    put(btnTop + 1, bx + (bw - Text.width(icon[i])) / 2, icon[i], fgc[i], bg[i], true);
+                    put(btnTop + 2, bx + 1, " ".repeat(bw - 2), bg[i], bg[i], false);
+                    put(btnTop + 2, bx, "▀", bg[i], -1, false); put(btnTop + 2, bx + bw - 1, "▀", bg[i], -1, false);
+                    // gerundete Ecken: Ober-/Unterkante als Halbblöcke, nur die Mitte voll
+                    for (int k = 1; k < bw - 1; k++) { gch[btnTop][bx + k] = '▄'; gfg[btnTop][bx + k] = bg[i]; gbg[btnTop][bx + k] = glowAt(btnTop, bx + k); gch[btnTop + 2][bx + k] = '▀'; gfg[btnTop + 2][bx + k] = bg[i]; gbg[btnTop + 2][bx + k] = glowAt(btnTop + 2, bx + k); }
+                    zones.add(new int[]{bx, bx + bw - 1, btnTop + 1, btnTop + 3, i});
+                    int lx = x0 + i * (slot + gap) + (slot - Text.width(names[i])) / 2;
+                    put(btnTop + 3, lx, names[i], 252, -1, false);
+                } else {
+                    String b = "[ " + names[i] + " ]"; int tx = x0 + i * (slot + gap);
+                    put(btnTop, tx, b, 255, -1, true);
+                    zones.add(new int[]{tx, tx + Text.width(b) - 1, btnTop + 1, btnTop + 1, i});
                 }
-                zones.add(new int[]{x, x + wd[i] - 1, btnTop + 1, btnTop + btnH, i});
-                x += wd[i] + 2;
             }
-            for (int r = 0; r < btnH; r++) rows[btnTop + r] = bl[r].toString();
-            rows[H - 2] = center(DIM + "Esc beendet · Leertaste stumm · I unterbricht · oder die Knöpfe anklicken" + RESET, W);
+            putC(H - 2, "Esc beendet · Leertaste stumm · I unterbricht", 244, false);
 
-            StringBuilder out2 = new StringBuilder("\033[H");
-            for (int i = 0; i < H; i++) { out2.append(rows[i]).append("\033[K"); if (i < H - 1) out2.append('\n'); }
-            Out.raw(out2.toString());
+            StringBuilder o = new StringBuilder("\033[H");
+            for (int r = 0; r < H; r++) {
+                int lb = -2, lf = -2;
+                for (int x = 0; x < W; x++) {
+                    char c = gch[r][x]; if (c == '\0') continue;
+                    int b = gbg[r][x], f = gfg[r][x];
+                    if (color && (b != lb || f != lf)) {
+                        o.append("\033[0m");
+                        if (b >= 0) o.append("\033[48;5;").append(b).append('m');
+                        if (f >= 0) o.append(f >> 20 != 0 ? "\033[1m" : "").append("\033[38;5;").append(f & 0xFFFFF).append('m');
+                        lb = b; lf = f;
+                    }
+                    o.append(c);
+                }
+                o.append(color ? "\033[0m" : "").append("\033[K");
+                if (r < H - 1) o.append('\n');
+            }
+            Out.raw(o.toString());
         }
+        static int glowAt(int r, int x) { return gbg[r][x]; }
 
         static final double[][] WAVES = {{1.1, 1.0, 1.0}, {1.7, -1.3, .72}, {2.6, 1.8, .5}, {0.8, -.7, .85}}; // Frequenz, Tempo, Anteil
         static void wave(char[][] g, int[][] col, double amp, int[] colors, double shift, double t) {
