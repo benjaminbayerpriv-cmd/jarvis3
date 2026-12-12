@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Jarvis · Discord-Overlay</title>
-  <link rel="stylesheet" href="/ui/fonts.css">
-  <link rel="stylesheet" href="/ui/styles.css">
+  <link rel="stylesheet" href="ui/fonts.css">
+  <link rel="stylesheet" href="ui/styles.css">
   <style>
     html, body { height: 100%; margin: 0; background: #0e0f10; overflow: hidden; }
     .live { position: fixed; inset: 0; z-index: 1; background: #0e0f10; animation: none; }
@@ -67,11 +67,22 @@
     }
     (function frame() { level += (target - level) * .25; glow.style.setProperty("--lvl", level.toFixed(3)); requestAnimationFrame(frame); })();
     function connect() {
-      const ws = new WebSocket(`ws://${location.host}/events`);
+      const u = new URL("events", location.href); u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(u);
       ws.onmessage = (e) => { try { apply(JSON.parse(e.data)); } catch {} };
       ws.onclose = () => setTimeout(connect, 1500);
     }
     connect();
+    // Als Discord-Activity (im Sprachkanal gestartet): dem Client melden, dass die Seite bereit ist.
+    if (new URLSearchParams(location.search).has("frame_id")) {
+      (async () => {
+        try {
+          const { clientId } = await (await fetch("config.json")).json();
+          const { DiscordSDK } = await import("./sdk.js");
+          const sdk = new DiscordSDK(clientId); await sdk.ready();
+        } catch (e) { console.warn("Discord-SDK:", e); }
+      })();
+    }
   </script>
 </body>
 </html>

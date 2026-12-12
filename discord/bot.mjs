@@ -21,7 +21,7 @@ if (!cfg.token) { console.error("Kein Bot-Token. Lege ~/.jarvis3/discord.json mi
 // ---------- Zustand und Overlay ----------
 const wake = new Wake({ activeMs: cfg.activeSeconds * 1000 });
 const view = { type: "state", state: "sleeping", caption: "", kind: "idle", muted: false, level: 0, sounds: SOUNDS, flash: null, user: "" };
-const overlay = startOverlay(cfg.overlayPort, () => view);
+const overlay = startOverlay(cfg.overlayPort, () => view, { secret: cfg.activitySecret, clientId: cfg.clientId });
 let flashTimer;
 function push(patch = {}) {
   Object.assign(view, patch);
