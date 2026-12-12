@@ -1,0 +1,204 @@
+// Jarvis im Discord-Sprachkanal: hört zu, wartet auf "Hey Jarvis", antwortet per Stimme, beobachtet das Soundboard.
+import { Client, GatewayIntentBits, ChannelType, Events } from "discord.js";
+import {
+  joinVoiceChannel, createAudioPlayer, createAudioResource, StreamType, EndBehaviorType, VoiceConnectionStatus, entersState,
+  AudioPlayerStatus, NoSubscriberBehavior,
+} from "@discordjs/voice";
+import opus from "@discordjs/opus";
+const { OpusEncoder } = opus;
+import { Readable } from "node:stream";
+import { loadConfig } from "./config.mjs";
+import { Wake, worthAnswering } from "./wake.mjs";
+import { SOUNDS, actionFor } from "./sounds.mjs";
+import { JarvisClient } from "./jarvis-client.mjs";
+import { startOverlay } from "./overlay-server.mjs";
+import { stereo48ToMono16, mono48ToStereo, rms16, splitSentences } from "./pcm.mjs";
+
+const cfg = loadConfig();
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+if (!cfg.token) { console.error("Kein Bot-Token. Lege ~/.jarvis3/discord.json mit {\"token\": \"…\"} an (siehe discord/README.md)."); process.exit(2); }
+
+// ---------- Zustand und Overlay ----------
+const wake = new Wake({ activeMs: cfg.activeSeconds * 1000 });
+const view = { type: "state", state: "sleeping", caption: "", kind: "idle", muted: false, level: 0, sounds: SOUNDS, flash: null, user: "" };
+const overlay = startOverlay(cfg.overlayPort, () => view);
+let flashTimer;
+function push(patch = {}) {
+  Object.assign(view, patch);
+  if (!view.muted && wake.active && view.state === "sleeping") view.state = "listening";
+  if (!wake.active && !view.muted && view.state === "listening") view.state = "sleeping";
+  overlay.broadcast(view);
+}
+function flash(sound, who) {
+  clearTimeout(flashTimer);
+  push({ flash: { name: sound.name, action: sound.action, label: sound.label, who } });
+  flashTimer = setTimeout(() => push({ flash: null }), 4000);
+}
+
+// ---------- Jarvis, Sprache ----------
+const jarvis = new JarvisClient(cfg.daemon, log);
+const voiceUrl = cfg.voiceService;
+async function stt(pcm16k) {
+  const r = await fetch(`${voiceUrl}/stt`, { method: "POST", body: pcm16k });
+  if (!r.ok) throw new Error(`STT ${r.status}`);
+  return String((await r.json()).text ?? "").trim();
+}
+async function tts(text) {
+  const r = await fetch(`${voiceUrl}/tts`, { method: "POST", body: JSON.stringify({ text }) });
+  if (!r.ok) throw new Error(`TTS ${r.status}`);
+  return Buffer.from(await r.arrayBuffer());      // int16 mono 48 kHz
+}
+
+const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+let speakEpoch = 0, queue = [], playing = false, levelTimer = null;
+function stopSpeaking() {
+  speakEpoch++; queue = []; player.stop(true); clearInterval(levelTimer);
+  if (view.state === "speaking") push({ state: wake.active ? "listening" : "sleeping", level: 0 });
+}
+async function playLoop(epoch) {
+  if (playing) return; playing = true;
+  try {
+    while (queue.length && epoch === speakEpoch) {
+      const pcm = await queue.shift().catch(() => null);
+      if (!pcm || !pcm.length || epoch !== speakEpoch) continue;
+      const start = Date.now();
+      clearInterval(levelTimer);
+      levelTimer = setInterval(() => {                       // Pegel passend zur Wiedergabe für den Leuchteffekt
+        const at = Math.floor(((Date.now() - start) / 1000) * 96000 / 2) * 2;
+        push({ level: Math.min(1, rms16(pcm, at, at + 3840) * 4) });
+      }, 60);
+      push({ state: "speaking" });
+      player.play(createAudioResource(Readable.from([mono48ToStereo(pcm)]), { inputType: StreamType.Raw }));
+      await entersState(player, AudioPlayerStatus.Playing, 5000).catch(() => {});
+      await entersState(player, AudioPlayerStatus.Idle, 120000).catch(() => {});
+      clearInterval(levelTimer);
+    }
+  } finally {
+    playing = false; clearInterval(levelTimer);
+    if (epoch === speakEpoch) { wake.active && wake.extend(); push({ state: wake.active ? "listening" : "sleeping", level: 0 }); }
+    else if (queue.length) playLoop(speakEpoch);
+  }
+}
+function say(text) { queue.push(tts(text)); playLoop(speakEpoch); }
+
+let askEpoch = 0;
+async function ask(text) {
+  const mine = ++askEpoch;
+  stopSpeaking(); jarvis.stop();
+  push({ state: "thinking", caption: text, kind: "user", user: text });
+  let rest = "", shown = "", first = true;
+  const out = (sentences) => { for (const s of sentences) say(s); };
+  try {
+    await jarvis.ask(text, (delta) => {
+      if (mine !== askEpoch) return;
+      shown += delta; rest += delta;
+      const r = splitSentences(rest); rest = r.rest; out(r.sentences);
+      if (first && shown.trim()) { first = false; push({ kind: "jarvis" }); }
+      push({ caption: shown.slice(-280), kind: "jarvis" });
+    });
+    if (mine !== askEpoch) return;
+    out(splitSentences(rest, true).sentences);
+    if (!shown.trim()) say("Dazu habe ich keine Antwort bekommen.");
+  } catch (e) {
+    if (mine !== askEpoch) return;
+    log("Jarvis-Fehler:", e.message); push({ caption: "Jarvis ist gerade nicht erreichbar.", kind: "jarvis", state: wake.active ? "listening" : "sleeping" });
+    say("Ich komme gerade nicht an Jarvis heran.");
+  }
+}
+
+// ---------- Aktionen (Soundboard und Sprache) ----------
+function runAction(a, who = "") {
+  switch (a) {
+    case "mute": {
+      wake.muted = !wake.muted; stopSpeaking(); jarvis.stop(); push({ muted: wake.muted, state: wake.muted ? "muted" : (wake.active ? "listening" : "sleeping"), caption: wake.muted ? "Stumm – ich höre nicht zu" : "", kind: "idle" });
+      if (!wake.muted) say("Ich höre wieder zu."); break;
+    }
+    case "end": askEpoch++; stopSpeaking(); jarvis.stop(); wake.end(); push({ state: "sleeping", caption: "", kind: "idle" }); say("Gespräch beendet. Sag Hey Jarvis, wenn du mich brauchst."); break;
+    case "interrupt": askEpoch++; stopSpeaking(); jarvis.stop(); push({ state: wake.active ? "listening" : "sleeping", caption: "", kind: "idle" }); break;
+    case "new": askEpoch++; stopSpeaking(); jarvis.newChat(); wake.extend(); push({ state: "listening", caption: "Neues Gespräch", kind: "idle" }); say("Neues Gespräch. Ich höre zu."); break;
+    case "wake": wake.muted = false; wake.extend(); push({ muted: false, state: "listening", caption: "", kind: "idle" }); say("Ja?"); break;
+  }
+}
+
+// ---------- Sprachkanal ----------
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildExpressions] });
+const decoders = new Map();
+const busyUsers = new Set();
+let connection, guild;
+
+async function onUtterance(userId, pcm) {
+  if (wake.muted && !pcm.length) return;
+  const user = await client.users.fetch(userId).catch(() => null);
+  if (user?.bot) return;
+  let text;
+  try { text = await stt(pcm); } catch (e) { log("Erkennung fehlgeschlagen:", e.message); return; }
+  if (!text) return;
+  log(`${user?.username ?? userId}: ${text}`);
+  const r = wake.hear(text);
+  if (r.woke && !r.ask) { push({ state: "listening", caption: "", kind: "idle" }); stopSpeaking(); say("Ja?"); return; }
+  if (r.ask) ask(r.ask);
+  else if (!wake.active && !wake.muted) push({ user: text });
+}
+
+function listen(conn) {
+  conn.receiver.speaking.on("start", (userId) => {
+    if (busyUsers.has(userId) || userId === client.user.id) return;
+    busyUsers.add(userId);
+    const opus = conn.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.AfterSilence, duration: 900 } });
+    let dec = decoders.get(userId); if (!dec) decoders.set(userId, dec = new OpusEncoder(48000, 2));
+    const chunks = [];
+    opus.on("data", (packet) => { try { chunks.push(dec.decode(packet)); } catch { /* beschädigtes Paket */ } if (chunks.length > 1500) opus.destroy(); });
+    opus.on("end", () => {
+      busyUsers.delete(userId);
+      const pcm = stereo48ToMono16(Buffer.concat(chunks));
+      if (pcm.length < 16000 * 2 * 0.5 || rms16(pcm) < 0.004) return;   // unter 0,5 s oder fast still
+      onUtterance(userId, pcm);
+    });
+    opus.on("error", () => busyUsers.delete(userId));
+  });
+}
+
+async function join() {
+  guild = cfg.guildId ? await client.guilds.fetch(cfg.guildId) : client.guilds.cache.first();
+  if (!guild) throw new Error("Der Bot ist auf keinem Server. Lade ihn mit dem Einladungslink ein.");
+  await guild.channels.fetch();
+  const want = cfg.channel.toLowerCase();
+  const channel = guild.channels.cache.find((c) => (c.type === ChannelType.GuildVoice || c.type === ChannelType.GuildStageVoice) && c.name.toLowerCase().includes(want));
+  if (!channel) throw new Error(`Sprachkanal "${cfg.channel}" nicht gefunden`);
+  connection = joinVoiceChannel({ channelId: channel.id, guildId: guild.id, adapterCreator: guild.voiceAdapterCreator, selfDeaf: false, selfMute: false });
+  await entersState(connection, VoiceConnectionStatus.Ready, 30000);
+  connection.subscribe(player);
+  listen(connection);
+  connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    try { await Promise.race([entersState(connection, VoiceConnectionStatus.Signalling, 5000), entersState(connection, VoiceConnectionStatus.Connecting, 5000)]); }
+    catch { connection.destroy(); log("Verbindung verloren, trete neu bei …"); setTimeout(() => join().catch((e) => log(e.message)), 3000); }
+  });
+  log(`Im Sprachkanal "${channel.name}" (${guild.name}). Sag "Hey Jarvis".`);
+}
+
+// ---------- Soundboard beobachten ----------
+const soundNames = new Map();
+async function refreshSounds() {
+  try {
+    const res = await client.rest.get(`/guilds/${guild.id}/soundboard-sounds`);
+    for (const s of res.items ?? res) soundNames.set(String(s.sound_id), s.name);
+  } catch (e) { log("Soundboard-Liste nicht lesbar:", e.message); }
+}
+client.on(Events.Raw ?? "raw", async (p) => {
+  if (p.t !== "VOICE_CHANNEL_EFFECT_SEND" || !p.d?.sound_id) return;
+  const id = String(p.d.sound_id);
+  if (!soundNames.has(id)) await refreshSounds();
+  const sound = actionFor(soundNames.get(id));
+  const who = (await client.users.fetch(p.d.user_id).catch(() => null))?.username ?? "";
+  log(`Soundboard: ${soundNames.get(id) ?? id}${sound ? ` -> ${sound.action}` : " (keine Aktion)"}`);
+  if (sound) { flash(sound, who); runAction(sound.action, who); }
+});
+
+client.once(Events.ClientReady, async () => {
+  log(`Eingeloggt als ${client.user.tag}`);
+  await jarvis.connect();
+  try { await join(); await refreshSounds(); push(); } catch (e) { console.error(e.message); process.exit(1); }
+});
+process.on("SIGINT", () => { jarvis.close(); connection?.destroy(); client.destroy(); overlay.close(); process.exit(0); });
+client.login(cfg.token);
+console.log(`Overlay: http://127.0.0.1:${cfg.overlayPort}/`);
