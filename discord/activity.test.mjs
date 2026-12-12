@@ -21,3 +21,8 @@ test("logo.js: kein festes http", () => {
 test("andere Dateien bleiben unverändert", () => {
   assert.equal(rewriteUi("styles.css", "a{}"), "a{}");
 });
+
+test("rewriteUi: app.js versteht follow (gemeinsamer Chat)", () => {
+  const out = rewriteUi("app.js", 'const DAEMON = "x";\n  switch (m.type) {\n    case "state":\n      break;\n  }');
+  assert.match(out, /case "follow": currentSession = m\.id/);
+});

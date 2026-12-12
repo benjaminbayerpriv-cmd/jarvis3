@@ -17,7 +17,9 @@ export function rewriteUi(name, text) {
     return `import { token } from "./discord-boot.js";\n` + text
       .replace(/const DAEMON = [^\n]*\n/, "const DAEMON = location.host;\n")
       .replace("ws://${DAEMON}/ui", "${location.protocol === \"https:\" ? \"wss\" : \"ws\"}://${DAEMON}/ui${token ? \"?t=\" + encodeURIComponent(token) : \"\"}")
-      .replaceAll("http://${DAEMON}", "${location.protocol}//${DAEMON}");
+      .replaceAll("http://${DAEMON}", "${location.protocol}//${DAEMON}")
+      // Gemeinsamer Chat: der Bot schickt "follow", Zuschauer wechseln damit in den Chat des Besitzers
+      .replace('    case "state":\n', '    case "follow": currentSession = m.id; renderState(); if (!m.id) { turns.innerHTML = ""; current = null; setZero(true); } break;\n    case "state":\n');
   }
   if (name === "logo.js") return text.replaceAll("http://${host}", "${location.protocol}//${host}");
   return text;
@@ -123,14 +125,24 @@ export function startOverlay(port, snapshot, opts = {}) {
     socket.destroy();
   });
   wssEvents.on("connection", (ws) => ws.send(JSON.stringify(snapshot())));
+  // Gemeinsamer Chat: alle Zuschauer folgen dem Chat, den ein Besitzer gerade geöffnet hat oder in dem er schreibt.
+  const shared = { session: null };
+  const follow = (client, reopen = true) => {
+    if (client.readyState !== 1) return;
+    client.send(JSON.stringify({ type: "follow", id: shared.session }));
+    if (reopen && shared.session && client.up?.readyState === 1) client.up.send(JSON.stringify({ type: "open", id: shared.session }));
+  };
+  const followAll = (reopen = true) => { for (const c of uiClients) if (c.who?.role === "viewer") follow(c, reopen); };
   wssUi.on("connection", (client) => {
     uiClients.add(client);
-    const up = new WebSocket(daemonWs);       // ohne Origin-Kopf: der Daemon behandelt ihn wie einen lokalen Client
+    const up = client.up = new WebSocket(daemonWs);       // ohne Origin-Kopf: der Daemon behandelt ihn wie einen lokalen Client
     const pending = [];
-    up.on("open", () => { for (const m of pending.splice(0)) up.send(m); });
+    up.on("open", () => { for (const m of pending.splice(0)) up.send(m); if (client.who?.role === "viewer") follow(client); });
     up.on("message", (raw) => {
       let m; try { m = JSON.parse(String(raw)); } catch { client.send(String(raw)); return; }
       if (m.type === "speech") return;       // Mikrofon- und Lautsprecher-Ereignisse des Desktops gehören nicht in den Discord-Kanal
+      if (m.type === "session" && m.id && client.who?.role !== "viewer" && m.id !== shared.session) { shared.session = m.id; followAll(); }   // neuer Chat eines Besitzers
+      if (m.type === "state" && client.who?.role === "viewer" && up.readyState === 1) up.send('{"type":"history"}');                      // Seitenleiste der Zuschauer aktuell halten
       if (client.readyState === 1) client.send(String(raw));
     });
     up.on("close", () => client.close()); up.on("error", () => client.close());
@@ -138,6 +150,14 @@ export function startOverlay(port, snapshot, opts = {}) {
       if (client.who?.role === "viewer") return;      // Zuschauer sehen alles, bedienen aber nichts
       let m; try { m = JSON.parse(String(raw)); } catch { return; }
       if (m.type === "voice") { api.onVoice?.(m.mode, client); return; }   // Sprache läuft über den Discord-Bot, nicht über das Mikrofon des Rechners
+      if (m.type === "open") { shared.session = m.id ?? null; followAll(); }
+      else if (m.type === "new") { shared.session = null; followAll(false); }
+      else if (m.type === "chat") {
+        if (m.session) shared.session = m.session;
+        const n = JSON.stringify({ type: "notice", text: `${client.who?.name ?? "Jemand"} schreibt …` });
+        for (const c of uiClients) if (c.who?.role === "viewer" && c.readyState === 1) c.send(n);
+        setTimeout(() => followAll(), 500);          // Zuschauer laden den Chat neu und sehen die Frage und die laufende Antwort
+      }
       api.onClientMessage?.(m);
       const data = String(raw);
       if (up.readyState === 1) up.send(data); else pending.push(data);
