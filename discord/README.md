@@ -22,3 +22,9 @@ Ein Bot, der in einem Sprachkanal zuhört, auf **„Hey Jarvis“** wartet, die 
 - Nur Sätze mit **„Hey Jarvis, …“** werden beantwortet. Sagst du nur „Hey Jarvis“, zählt der nächste Satz (8 s). Wer ein Gesprächsfenster ohne Weckwort will, setzt `activeSeconds` (z. B. 25) in `discord.json`.
 - Soundboard-Tasten (`sounds.mjs`): **Mute Toggle** (stumm/zuhören), **Chat beenden**, **Jarvis stopp** (Antwort abbrechen), **Neuer Chat**, **Backend wechseln** (nächstes bereites Backend: OpenCode, Hermes, Claude, Codex), **Hey Jarvis** (aufwecken). Per Sprache geht es auch: „Hey Jarvis, wechsel zu Claude“, „Hey Jarvis, nächstes Backend“, „Hey Jarvis, welches Backend?“. Nach dem Wechsel beginnt ein neues Gespräch, das Overlay zeigt das aktive Backend im Abzeichen. Der Bot sieht sie über das Gateway-Ereignis `VOICE_CHANNEL_EFFECT_SEND` und zeigt die Zuordnung im Overlay an.
 - Tests: `npm test`. Overlay ohne Discord ansehen: `node overlay-demo.mjs`.
+
+
+## Activity mit der Original-Oberfläche
+- Die Activity „Jarvis“ zeigt die Original-Oberfläche des Daemons im Sprachkanal. Alle im Kanal sehen dasselbe und die Mauszeiger der anderen; **steuern** darf nur, wer über Discord als freigegebener Nutzer bestätigt ist (Standard: Server-Besitzer, sonst `allowedUsers`). Alle anderen sind Zuschauer.
+- Einrichtung: Developer Portal → Activities aktivieren, URL-Zuordnung `/` → `<tunnel>/<activitySecret>`, OAuth2-Redirect `https://127.0.0.1`, Client-Secret in `~/.jarvis3/discord.json` als `clientSecret`.
+- Spracherkennung: `start.sh` startet zwei `whisper-server` (Metal, Modell `~/.jarvis3/models/ggml-large-v3-turbo-q5_0.bin`): voll (7792) und verkürzt (7793) für die Weckwort-Suche. Ohne sie nutzt der Bot den langsameren Sprachdienst.

@@ -42,7 +42,7 @@ export function startOverlay(port, snapshot, opts = {}) {
   async function exchange(code) {
     if (!clientSecret) throw Object.assign(new Error("Client-Secret fehlt in discord.json"), { status: 503 });
     const r = await fetch("https://discord.com/api/v10/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, grant_type: "authorization_code", code }) });
+      body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, grant_type: "authorization_code", code, redirect_uri: "https://127.0.0.1" }) });
     if (!r.ok) throw Object.assign(new Error("Discord-Anmeldung abgelehnt"), { status: 401 });
     const { access_token } = await r.json();
     const me = await (await fetch("https://discord.com/api/v10/users/@me", { headers: { Authorization: `Bearer ${access_token}` } })).json();
@@ -62,10 +62,11 @@ export function startOverlay(port, snapshot, opts = {}) {
         // Alle im Kanal dürfen zusehen ("viewer"); steuern ("owner") darf nur, wer über Discord als freigegebener Nutzer bestätigt ist.
         let raw = ""; for await (const c of req) { raw += c; if (raw.length > 4096) break; }
         try {
-          const { code } = JSON.parse(raw || "{}");
+          const { code, authError } = JSON.parse(raw || "{}");
+          if (authError) log("Activity-Anmeldung fehlgeschlagen:", String(authError).slice(0, 200));
           let who = { id: "", name: "" }, role = "viewer";
           if (clientSecret && code) {
-            who = await exchange(String(code));
+            who = await exchange(String(code)).catch((e) => { log("Token-Tausch fehlgeschlagen:", e.message); return { id: "", name: "" }; });
             if (allowedIds().includes(who.id)) role = "owner";
           }
           const color = COLORS[sessions.size % COLORS.length];

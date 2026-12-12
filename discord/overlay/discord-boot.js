@@ -42,12 +42,12 @@ if (inDiscord) {
     const { DiscordSDK } = await import("./sdk.js");
     const sdk = new DiscordSDK(clientId);
     await sdk.ready();
-    let code = "";
+    let code = "", authError = "";
     if (hasSecret) {
       const ask = (prompt) => sdk.commands.authorize({ client_id: clientId, response_type: "code", state: "", ...(prompt ? { prompt } : {}), scope: ["identify"] });
-      try { ({ code } = await ask("none")); } catch { try { ({ code } = await ask("")); } catch (e) { console.warn("authorize:", e); } }   // beim ersten Mal fragt Discord einmal nach
+      try { ({ code } = await ask("none")); } catch { try { ({ code } = await ask("")); } catch (e) { authError = String(e?.message ?? e?.code ?? e); console.warn("authorize:", e); } }   // beim ersten Mal fragt Discord einmal nach
     }
-    const me = await (await fetch("api/token", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) })).json();
+    const me = await (await fetch("api/token", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, authError }) })).json();
     token = me.token ?? "";
     if (token) startPresence(me);
   } catch (e) { console.warn("Discord-Anmeldung:", e); }
