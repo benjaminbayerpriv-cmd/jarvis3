@@ -97,6 +97,7 @@ async function ask(text) {
       push({ caption: shown.slice(-280), kind: "jarvis" });
     });
     if (mine !== askEpoch) return;
+    log(`Jarvis: ${shown.slice(0, 200)}`);
     out(splitSentences(rest, true).sentences);
     if (!shown.trim()) say("Dazu habe ich keine Antwort bekommen.");
   } catch (e) {
@@ -123,13 +124,16 @@ function runAction(a, who = "") {
 // ---------- Sprachkanal ----------
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildExpressions] });
 const decoders = new Map();
-const busyUsers = new Set();
+const busyUsers = new Set(), warned = new Set();
 let connection, guild;
 
 async function onUtterance(userId, pcm) {
   if (wake.muted && !pcm.length) return;
   const user = await client.users.fetch(userId).catch(() => null);
   if (user?.bot) return;
+  // Jarvis darf den Rechner bedienen: nur erlaubte Nutzer (Standard: Serverbesitzer) dürfen ihn ansprechen.
+  const allowed = cfg.allowedUsers.length ? cfg.allowedUsers : [guild?.ownerId];
+  if (!allowed.includes(userId)) { if (!warned.has(userId)) { warned.add(userId); log(`Ignoriere ${user?.username ?? userId} (${userId}): nicht in allowedUsers`); } return; }
   let text;
   try { text = await stt(pcm); } catch (e) { log("Erkennung fehlgeschlagen:", e.message); return; }
   if (!text) return;

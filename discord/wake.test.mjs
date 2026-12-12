@@ -9,6 +9,7 @@ test("Aktivierungswort in Varianten", () => {
   assert.equal(wakeWord("Hey Dscharwis, mach Musik").rest, "mach Musik");
   assert.equal(wakeWord("Ich habe heute Jarvis gesehen").woke, false);
   assert.equal(wakeWord("Das ist ein Test").woke, false);
+  assert.deepEqual(wakeWord("Jarvis, wer ist Einstein?"), { woke: true, rest: "wer ist Einstein?" });
   assert.equal(wakeWord("Na, was sagst du, Hey Jarvis erzähl einen Witz").rest, "erzähl einen Witz");
 });
 test("Geräusche sind keine Fragen", () => {

@@ -15,6 +15,7 @@ export function loadConfig() {
     daemon: process.env.JARVIS_DAEMON || file.daemon || "ws://127.0.0.1:7777/ui",
     voiceService: process.env.JARVIS_DISCORD_VOICE_URL || file.voiceService || "http://127.0.0.1:7791",
     overlayPort: Number(process.env.JARVIS_DISCORD_OVERLAY_PORT || file.overlayPort || 7790),
+    allowedUsers: String(process.env.DISCORD_ALLOWED_USERS || (file.allowedUsers ?? []).join(",")).split(",").map((x) => x.trim()).filter(Boolean),
     activeSeconds: Number(file.activeSeconds || 25),
   };
 }

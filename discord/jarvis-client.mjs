@@ -17,11 +17,12 @@ export class JarvisClient {
   get ready() { return this.ws?.readyState === WebSocket.OPEN; }
   onMessage(m) {
     if (m.type === "session" && this.turn && !this.session && m.id) this.session = m.id;
+    if (this.turn && !this.session && typeof m.session === "string" && m.type === "delta") this.session = m.session;
     const t = this.turn;
     if (!t || (m.session && this.session && m.session !== this.session)) return;
     if (m.type === "delta" && typeof m.text === "string") t.push(m.text);
     else if (m.type === "done") t.finish();
-    else if (m.type === "stopped") t.finish();
+    // "stopped" kommt auch beim Start einer neuen Frage (Vorlauf) und beendet sie nicht; Abbruch macht stop() selbst.
     else if (m.type === "error") t.fail(new Error(String(m.message ?? "Fehler")));
   }
   /** Stellt eine Frage; onText bekommt jeden Textschnipsel, das Ergebnis ist der ganze Text. Löst beim Fertigwerden oder Stopp auf. */

@@ -15,7 +15,8 @@ export function mono48ToStereo(buf) {
 }
 export function rms16(buf, from = 0, to = buf.length) {
   let sum = 0, n = 0;
-  for (let i = from; i + 1 < to; i += 2) { const v = buf.readInt16LE(i) / 32768; sum += v * v; n++; }
+  to = Math.min(to, buf.length);
+  for (let i = Math.max(0, from); i + 1 < to; i += 2) { const v = buf.readInt16LE(i) / 32768; sum += v * v; n++; }
   return n ? Math.sqrt(sum / n) : 0;
 }
 /** Satzgrenzen für die Sprachausgabe im Strom: gibt fertige Sätze zurück und behält den Rest. */

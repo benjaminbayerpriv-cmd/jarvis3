@@ -14,3 +14,4 @@ test("Satzteilung im Strom", () => {
   r = splitSentences("Kurz.", true); assert.deepEqual(r.sentences, ["Kurz."]);
   r = splitSentences("Noch kein Ende", false); assert.deepEqual(r.sentences, []);
 });
+test("rms16 liest nie über das Ende hinaus", () => { assert.equal(rms16(Buffer.alloc(10), 8, 4000), 0); assert.equal(rms16(Buffer.alloc(10), 9000, 9100), 0); });

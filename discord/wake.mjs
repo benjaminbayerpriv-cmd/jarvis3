@@ -9,6 +9,8 @@ export function wakeWord(text) {
   const t = String(text ?? "").trim();
   const m = t.match(HEY);
   if (m) return { woke: true, rest: t.slice(m.index + m[0].length).trim() };
+  const b = t.match(BARE);   // auch "Jarvis, …" ganz am Anfang weckt (Whisper verschluckt das "Hey" oft)
+  if (b) return { woke: true, rest: t.slice(b[0].length).trim() };
   return { woke: false, rest: t };
 }
 
