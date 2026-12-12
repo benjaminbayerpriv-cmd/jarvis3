@@ -12,13 +12,13 @@ Ein Bot, der in einem Sprachkanal zuhört, auf **„Hey Jarvis“** wartet, die 
    ```sh
    mkdir -p ~/.jarvis3 && printf '{"token":"…","channel":"Musik"}' > ~/.jarvis3/discord.json && chmod 600 ~/.jarvis3/discord.json
    ```
-   Weitere Felder: `guildId`, `daemon` (Standard `ws://127.0.0.1:7777/ui`), `activeSeconds` (Standard 25).
+   Weitere Felder: `guildId`, `daemon` (Standard `ws://127.0.0.1:7777/ui`), `activeSeconds` (Standard 0).
 4. `npm install` in diesem Ordner. Der Jarvis-Daemon muss laufen.
 5. `./start.sh` startet den Sprachdienst (faster-whisper + Supertonic, getrennt vom Desktop-Sidecar) und den Bot.
 6. Einmalig die Soundboard-Sounds anlegen: `node setup-sounds.mjs`
 
 ## Bedienung
 
-- „Hey Jarvis, …“ weckt ihn; er bleibt 25 s im Gespräch (jede Frage verlängert), Fragen ohne Aktivierungswort gehen dann auch.
+- Nur Sätze mit **„Hey Jarvis, …“** werden beantwortet. Sagst du nur „Hey Jarvis“, zählt der nächste Satz (8 s). Wer ein Gesprächsfenster ohne Weckwort will, setzt `activeSeconds` (z. B. 25) in `discord.json`.
 - Soundboard-Tasten (`sounds.mjs`): **Mute Toggle** (stumm/zuhören), **Chat beenden**, **Jarvis stopp** (Antwort abbrechen), **Neuer Chat**, **Hey Jarvis** (aufwecken). Der Bot sieht sie über das Gateway-Ereignis `VOICE_CHANNEL_EFFECT_SEND` und zeigt die Zuordnung im Overlay an.
 - Tests: `npm test`. Overlay ohne Discord ansehen: `node overlay-demo.mjs`.

@@ -25,8 +25,8 @@ const overlay = startOverlay(cfg.overlayPort, () => view);
 let flashTimer;
 function push(patch = {}) {
   Object.assign(view, patch);
-  if (!view.muted && wake.active && view.state === "sleeping") view.state = "listening";
-  if (!wake.active && !view.muted && view.state === "listening") view.state = "sleeping";
+  if (!view.muted && wake.awake && view.state === "sleeping") view.state = "listening";
+  if (!wake.awake && !view.muted && view.state === "listening") view.state = "sleeping";
   overlay.broadcast(view);
 }
 function flash(sound, who) {
@@ -53,7 +53,7 @@ const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavi
 let speakEpoch = 0, queue = [], playing = false, levelTimer = null;
 function stopSpeaking() {
   speakEpoch++; queue = []; player.stop(true); clearInterval(levelTimer);
-  if (view.state === "speaking") push({ state: wake.active ? "listening" : "sleeping", level: 0 });
+  if (view.state === "speaking") push({ state: wake.awake ? "listening" : "sleeping", level: 0 });
 }
 async function playLoop(epoch) {
   if (playing) return; playing = true;
@@ -75,7 +75,7 @@ async function playLoop(epoch) {
     }
   } finally {
     playing = false; clearInterval(levelTimer);
-    if (epoch === speakEpoch) { wake.active && wake.extend(); push({ state: wake.active ? "listening" : "sleeping", level: 0 }); }
+    if (epoch === speakEpoch) { wake.active && wake.extend(); push({ state: wake.awake ? "listening" : "sleeping", level: 0 }); }
     else if (queue.length) playLoop(speakEpoch);
   }
 }
@@ -102,7 +102,7 @@ async function ask(text) {
     if (!shown.trim()) say("Dazu habe ich keine Antwort bekommen.");
   } catch (e) {
     if (mine !== askEpoch) return;
-    log("Jarvis-Fehler:", e.message); push({ caption: "Jarvis ist gerade nicht erreichbar.", kind: "jarvis", state: wake.active ? "listening" : "sleeping" });
+    log("Jarvis-Fehler:", e.message); push({ caption: "Jarvis ist gerade nicht erreichbar.", kind: "jarvis", state: wake.awake ? "listening" : "sleeping" });
     say("Ich komme gerade nicht an Jarvis heran.");
   }
 }
@@ -111,13 +111,13 @@ async function ask(text) {
 function runAction(a, who = "") {
   switch (a) {
     case "mute": {
-      wake.muted = !wake.muted; stopSpeaking(); jarvis.stop(); push({ muted: wake.muted, state: wake.muted ? "muted" : (wake.active ? "listening" : "sleeping"), caption: wake.muted ? "Stumm – ich höre nicht zu" : "", kind: "idle" });
+      wake.muted = !wake.muted; stopSpeaking(); jarvis.stop(); push({ muted: wake.muted, state: wake.muted ? "muted" : (wake.awake ? "listening" : "sleeping"), caption: wake.muted ? "Stumm – ich höre nicht zu" : "", kind: "idle" });
       if (!wake.muted) say("Ich höre wieder zu."); break;
     }
     case "end": askEpoch++; stopSpeaking(); jarvis.stop(); wake.end(); push({ state: "sleeping", caption: "", kind: "idle" }); say("Gespräch beendet. Sag Hey Jarvis, wenn du mich brauchst."); break;
-    case "interrupt": askEpoch++; stopSpeaking(); jarvis.stop(); push({ state: wake.active ? "listening" : "sleeping", caption: "", kind: "idle" }); break;
-    case "new": askEpoch++; stopSpeaking(); jarvis.newChat(); wake.extend(); push({ state: "listening", caption: "Neues Gespräch", kind: "idle" }); say("Neues Gespräch. Ich höre zu."); break;
-    case "wake": wake.muted = false; wake.extend(); push({ muted: false, state: "listening", caption: "", kind: "idle" }); say("Ja?"); break;
+    case "interrupt": askEpoch++; stopSpeaking(); jarvis.stop(); push({ state: wake.awake ? "listening" : "sleeping", caption: "", kind: "idle" }); break;
+    case "new": askEpoch++; stopSpeaking(); jarvis.newChat(); wake.arm(); push({ state: "listening", caption: "Neues Gespräch", kind: "idle" }); say("Neues Gespräch. Ich höre zu."); break;
+    case "wake": wake.muted = false; wake.extend(); wake.arm(); push({ muted: false, state: "listening", caption: "", kind: "idle" }); say("Ja?"); break;
   }
 }
 
@@ -139,9 +139,9 @@ async function onUtterance(userId, pcm) {
   if (!text) return;
   log(`${user?.username ?? userId}: ${text}`);
   const r = wake.hear(text);
-  if (r.woke && !r.ask) { push({ state: "listening", caption: "", kind: "idle" }); stopSpeaking(); say("Ja?"); return; }
+  if (r.woke && !r.ask) { push({ state: "listening", caption: "Ja?", kind: "idle" }); stopSpeaking(); say("Ja?"); return; }
   if (r.ask) ask(r.ask);
-  else if (!wake.active && !wake.muted) push({ user: text });
+  else if (!wake.awake && !wake.muted) push({ user: text });
 }
 
 function listen(conn) {

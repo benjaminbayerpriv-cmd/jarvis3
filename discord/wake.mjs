@@ -25,17 +25,26 @@ export function worthAnswering(text) {
   return t.length >= 3 && !NOISE.test(t) && /\p{L}{2,}/u.test(t);
 }
 
-/** Zustandsmaschine pro Sprachkanal: schlafend -> (Hey Jarvis) -> aktiv bis zur Stille oder "Chat beenden". */
+/** Zustandsmaschine: Jarvis antwortet nur auf Sätze mit "Hey Jarvis" (oder dem Satz direkt nach einem einzelnen "Hey Jarvis").
+ *  Optional (activeMs > 0) bleibt er danach im Gespräch und beantwortet auch Sätze ohne Weckwort. */
 export class Wake {
-  constructor({ activeMs = 25000, now = () => Date.now() } = {}) { this.activeMs = activeMs; this.now = now; this.until = 0; this.muted = false; }
+  constructor({ activeMs = 0, armMs = 8000, now = () => Date.now() } = {}) { this.activeMs = activeMs; this.armMs = armMs; this.now = now; this.until = 0; this.armed = 0; this.muted = false; }
   get active() { return !this.muted && this.now() < this.until; }
+  get awake() { return !this.muted && (this.now() < this.until || this.now() < this.armed); }
   extend() { this.until = this.now() + this.activeMs; }
-  end() { this.until = 0; }
+  end() { this.until = 0; this.armed = 0; }
+  /** Nur "Hey Jarvis" gesagt: der nächste Satz (innerhalb von armMs) gilt als Frage. */
+  arm() { this.armed = this.now() + this.armMs; }
   /** @returns {{ask: string|null, woke: boolean}} ask = Text, der an Jarvis geht (null: ignorieren) */
   hear(text) {
     if (this.muted) return { ask: null, woke: false };
     const w = wakeWord(text);
-    if (w.woke) { this.extend(); return { ask: worthAnswering(w.rest) ? w.rest : null, woke: true }; }
+    if (w.woke) { this.extend(); this.armed = 0; if (worthAnswering(w.rest)) return { ask: w.rest, woke: true }; this.arm(); return { ask: null, woke: true }; }
+    if (this.armed && this.now() < this.armed) {
+      this.armed = 0; const t = stripName(text);
+      if (worthAnswering(t)) { this.extend(); return { ask: t, woke: false }; }
+      return { ask: null, woke: false };
+    }
     if (this.active) {
       const t = stripName(text);
       if (!worthAnswering(t)) return { ask: null, woke: false };
