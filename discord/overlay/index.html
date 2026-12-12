@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="de" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jarvis · Discord-Overlay</title>
+  <link rel="stylesheet" href="ui/fonts.css">
+  <link rel="stylesheet" href="ui/styles.css">
+  <style>
+    html, body { height: 100%; margin: 0; background: #0e0f10; overflow: hidden; }
+    .live { position: fixed; inset: 0; z-index: 1; background: #0e0f10; animation: none; }
+    .live-badge .who { opacity: .7; }
+    .live-caption { font-size: clamp(22px, 3.2vw, 40px); line-height: 1.3; }
+    .live[data-state="sleeping"] .live-glow .nl, .live[data-state="muted"] .live-glow .nl { --canvas-opacity: .28; }
+    .live[data-state="muted"] .live-dot { background: #777; animation: none; }
+    .live[data-state="thinking"] .live-caption::after { content: " …"; opacity: .6; }
+    /* Soundboard-Legende: welcher Sound welche Taste auslöst */
+    .board { position: fixed; z-index: 3; left: 24px; top: 24px; width: min(340px, 30vw); display: grid; gap: 8px; }
+    .board h2 { margin: 0 0 4px; font-size: 13px; font-weight: 500; letter-spacing: .04em; color: var(--on-surface-low); text-transform: uppercase; }
+    .key { display: grid; grid-template-columns: 34px 1fr; gap: 2px 10px; align-items: center; padding: 8px 12px; border-radius: 14px;
+      background: color-mix(in srgb, var(--surface) 82%, transparent); color: var(--on-surface); transition: background .2s, transform .2s, box-shadow .2s; }
+    .key .em { grid-row: span 2; font-size: 22px; text-align: center; }
+    .key .nm { font-size: 15px; font-weight: 500; }
+    .key .lb { font-size: 12px; color: var(--on-surface-low); }
+    .key.hit { background: var(--brand-pink); color: #fff; transform: scale(1.04); box-shadow: 0 0 0 3px #d8627e55, 0 8px 30px #d8627e66; }
+    .key.hit .lb { color: #ffe9ef; }
+    .hint { position: fixed; z-index: 3; left: 0; right: 0; bottom: 18px; text-align: center; font-size: 15px; color: var(--on-surface-low); }
+    .toast { position: fixed; z-index: 4; right: 28px; top: 28px; padding: 12px 18px; border-radius: 16px; background: var(--brand-pink); color: #fff; font-size: 16px;
+      opacity: 0; transform: translateY(-8px); transition: opacity .2s, transform .2s; max-width: 40vw; }
+    .toast.on { opacity: 1; transform: none; }
+  </style>
+</head>
+<body>
+  <div class="live" id="live" data-state="sleeping">
+    <div class="live-top"><span class="live-badge"><span class="live-dot"></span><span id="badge">Live</span></span></div>
+    <div class="live-caption" id="caption">Sag „Hey Jarvis“</div>
+    <div class="live-glow" id="glow"><div class="nl" aria-hidden="true"><div class="nl-layer nl-bg"><div class="nl-blob"><div class="nl-strip"></div></div></div><div class="nl-layer nl-fg"><div class="nl-blob"><div class="nl-strip"></div></div></div></div></div>
+  </div>
+  <aside class="board" id="board"><h2>Soundboard</h2></aside>
+  <div class="toast" id="toast"></div>
+  <div class="hint" id="hint">Aktivierungswort: „Hey Jarvis“</div>
+  <script>
+    const $ = (s) => document.querySelector(s);
+    const live = $("#live"), cap = $("#caption"), glow = $("#glow"), board = $("#board"), toast = $("#toast");
+    const LABEL = { sleeping: "Schläft", listening: "Hört zu", thinking: "Denkt nach", speaking: "Spricht", muted: "Stumm" };
+    let keys = new Map(), shown = null, level = 0, target = 0;
+    function build(sounds) {
+      if (keys.size === sounds.length) return;
+      board.querySelectorAll(".key").forEach((k) => k.remove()); keys.clear();
+      for (const s of sounds) {
+        const el = document.createElement("div"); el.className = "key";
+        el.innerHTML = `<span class="em"></span><span class="nm"></span><span class="lb"></span>`;
+        el.querySelector(".em").textContent = s.emoji; el.querySelector(".nm").textContent = s.name; el.querySelector(".lb").textContent = "→ " + s.label;
+        board.append(el); keys.set(s.action, el);
+      }
+    }
+    function apply(m) {
+      build(m.sounds ?? []);
+      live.dataset.state = m.state; $("#badge").textContent = "Live · " + (LABEL[m.state] ?? m.state) + (m.backend ? " · " + m.backend : "");
+      const idle = { sleeping: "Sag „Hey Jarvis“", listening: "Ich höre zu …", muted: "Stumm – ich höre nicht zu", thinking: "", speaking: "" }[m.state] ?? "";
+      cap.textContent = m.caption || idle; cap.classList.toggle("user", m.kind === "user");
+      target = m.state === "speaking" ? m.level : m.state === "listening" ? .12 : 0;
+      for (const [a, el] of keys) el.classList.toggle("hit", m.flash?.action === a);
+      if (m.flash && m.flash.name !== shown) { toast.textContent = `🔊 ${m.flash.name} → ${m.flash.label}` + (m.flash.who ? ` (${m.flash.who})` : ""); toast.classList.add("on"); }
+      if (!m.flash) toast.classList.remove("on");
+      shown = m.flash?.name ?? null;
+    }
+    (function frame() { level += (target - level) * .25; glow.style.setProperty("--lvl", level.toFixed(3)); requestAnimationFrame(frame); })();
+    function connect() {
+      const u = new URL("events", location.href); u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(u);
+      ws.onmessage = (e) => { try { apply(JSON.parse(e.data)); } catch {} };
+      ws.onclose = () => setTimeout(connect, 1500);
+    }
+    connect();
+    // Als Discord-Activity (im Sprachkanal gestartet): dem Client melden, dass die Seite bereit ist.
+    if (new URLSearchParams(location.search).has("frame_id")) {
+      (async () => {
+        try {
+          const { clientId } = await (await fetch("config.json")).json();
+          const { DiscordSDK } = await import("./sdk.js");
+          const sdk = new DiscordSDK(clientId); await sdk.ready();
+        } catch (e) { console.warn("Discord-SDK:", e); }
+      })();
+    }
+  </script>
+</body>
+</html>

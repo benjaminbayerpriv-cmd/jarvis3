@@ -1,0 +1,20 @@
+{
+  "name": "jarvis3-discord",
+  "private": true,
+  "type": "module",
+  "description": "Discord-Bot f\u00fcr Jarvis3: h\u00f6rt im Sprachkanal zu (Aktivierungswort \"Hey Jarvis\"), antwortet per Stimme, beobachtet das Soundboard und liefert eine Overlay-Seite mit dem Live-Effekt.",
+  "scripts": {
+    "start": "node bot.mjs",
+    "test": "node --test",
+    "build:sdk": "npx --yes esbuild sdk-entry.mjs --bundle --format=esm --minify --outfile=overlay/sdk.js"
+  },
+  "dependencies": {
+    "@discord/embedded-app-sdk": "^2.5.0",
+    "@discordjs/opus": "^0.10.0",
+    "@discordjs/voice": "^0.19.0",
+    "@snazzah/davey": "^0.1.6",
+    "discord.js": "^14.22.1",
+    "sodium-native": "^5.0.1",
+    "ws": "^8.18.0"
+  }
+}
