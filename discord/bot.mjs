@@ -13,7 +13,8 @@ import { parseBackendCommand, nextBackend } from "./backend.mjs";
 import { SOUNDS, actionFor } from "./sounds.mjs";
 import { JarvisClient } from "./jarvis-client.mjs";
 import { startOverlay } from "./overlay-server.mjs";
-import { stereo48ToMono16, mono48ToStereo, rms16, splitSentences } from "./pcm.mjs";
+import { stereo48ToMono16, mono48ToStereo, rms16, splitSentences, wav16 } from "./pcm.mjs";
+import { wakeWord } from "./wake.mjs";
 
 const cfg = loadConfig();
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
@@ -22,7 +23,12 @@ if (!cfg.token) { console.error("Kein Bot-Token. Lege ~/.jarvis3/discord.json mi
 // ---------- Zustand und Overlay ----------
 const wake = new Wake({ activeMs: cfg.activeSeconds * 1000 });
 const view = { type: "state", state: "sleeping", caption: "", kind: "idle", muted: false, backend: "", level: 0, sounds: SOUNDS, flash: null, user: "" };
-const overlay = startOverlay(cfg.overlayPort, () => view, { secret: cfg.activitySecret, clientId: cfg.clientId });
+const allowedList = () => (cfg.allowedUsers.length ? cfg.allowedUsers : [guild?.ownerId]).filter(Boolean);
+const overlay = startOverlay(cfg.overlayPort, () => view, { secret: cfg.activitySecret, clientId: cfg.clientId, clientSecret: cfg.clientSecret, allowedIds: allowedList, log });
+// Die Original-Oberfläche (Activity) bekommt dieselben Ereignisse wie vom Sprach-Sidecar des Desktops.
+const ui = (event, extra = {}) => overlay.toUi({ type: "speech", event, ...extra });
+let uiLevel = 0;
+let micLevelAt = 0;
 let flashTimer;
 function push(patch = {}) {
   Object.assign(view, patch);
@@ -40,7 +46,18 @@ function flash(sound, who) {
 const jarvis = new JarvisClient(cfg.daemon, log);
 const voiceUrl = cfg.voiceService;
 jarvis.onBackend = () => push({ backend: jarvis.activeLabel });
+let whisperOk = true;
 async function stt(pcm16k) {
+  if (whisperOk) {     // whisper.cpp (Metal) ist deutlich schneller als der CPU-Weg im Sprachdienst
+    try {
+      const form = new FormData();
+      form.append("file", new Blob([wav16(pcm16k)], { type: "audio/wav" }), "a.wav");
+      form.append("response_format", "json"); form.append("language", "de"); form.append("temperature", "0");
+      form.append("prompt", "Hey Jarvis. Jarvis, Discord, Claude, GitHub, Soundboard.");
+      const w = await fetch(`${cfg.whisperUrl}/inference`, { method: "POST", body: form, signal: AbortSignal.timeout(15000) });
+      if (w.ok) return String((await w.json()).text ?? "").replace(/\[[^\]]*\]/g, "").trim();
+    } catch { whisperOk = false; log("whisper-server nicht erreichbar, nutze den Sprachdienst"); setTimeout(() => { whisperOk = true; }, 30000); }
+  }
   const r = await fetch(`${voiceUrl}/stt`, { method: "POST", body: pcm16k });
   if (!r.ok) throw new Error(`STT ${r.status}`);
   return String((await r.json()).text ?? "").trim();
@@ -52,22 +69,26 @@ async function tts(text) {
 }
 
 const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
-let speakEpoch = 0, queue = [], playing = false, levelTimer = null;
+let speakEpoch = 0, queue = [], playing = false, levelTimer = null, uiSpeaking = false;
+const endUiSpeaking = () => { if (uiSpeaking) { uiSpeaking = false; ui("say_end"); ui("level", { mic: 0, out: 0 }); } };
 function stopSpeaking() {
-  speakEpoch++; queue = []; player.stop(true); clearInterval(levelTimer);
+  speakEpoch++; queue = []; player.stop(true); clearInterval(levelTimer); endUiSpeaking();
   if (view.state === "speaking") push({ state: wake.awake ? "listening" : "sleeping", level: 0 });
 }
 async function playLoop(epoch) {
   if (playing) return; playing = true;
   try {
     while (queue.length && epoch === speakEpoch) {
-      const pcm = await queue.shift().catch(() => null);
+      const item = queue.shift(), pcm = await item.p.catch(() => null);
       if (!pcm || !pcm.length || epoch !== speakEpoch) continue;
+      if (!uiSpeaking) { uiSpeaking = true; ui("say_start"); }
+      overlay.toUi({ type: "spoken", text: item.text });
       const start = Date.now();
       clearInterval(levelTimer);
       levelTimer = setInterval(() => {                       // Pegel passend zur Wiedergabe für den Leuchteffekt
         const at = Math.floor(((Date.now() - start) / 1000) * 96000 / 2) * 2;
-        push({ level: Math.min(1, rms16(pcm, at, at + 3840) * 4) });
+        const lv = Math.min(1, rms16(pcm, at, at + 3840) * 4);
+        push({ level: lv }); ui("level", { mic: 0, out: lv });
       }, 60);
       push({ state: "speaking" });
       player.play(createAudioResource(Readable.from([mono48ToStereo(pcm)]), { inputType: StreamType.Raw }));
@@ -76,12 +97,12 @@ async function playLoop(epoch) {
       clearInterval(levelTimer);
     }
   } finally {
-    playing = false; clearInterval(levelTimer);
+    playing = false; clearInterval(levelTimer); if (epoch === speakEpoch) endUiSpeaking();
     if (epoch === speakEpoch) { wake.active && wake.extend(); push({ state: wake.awake ? "listening" : "sleeping", level: 0 }); }
     else if (queue.length) playLoop(speakEpoch);
   }
 }
-function say(text) { queue.push(tts(text)); playLoop(speakEpoch); }
+function say(text) { queue.push({ text, p: tts(text) }); playLoop(speakEpoch); }
 
 let askEpoch = 0;
 async function ask(text) {
@@ -121,6 +142,18 @@ function switchBackend(id) {
   log(`Backend: ${b.label}`); say(`Jetzt mit ${b.label}. Neues Gespräch.`);
 }
 
+// ---------- Original-Oberfläche in der Activity ----------
+function setMuted(m) {
+  wake.muted = m; if (m) { stopSpeaking(); jarvis.stop(); }
+  push({ muted: m, state: m ? "muted" : (wake.awake ? "listening" : "sleeping"), caption: m ? "Stumm – ich höre nicht zu" : "", kind: "idle" });
+  if (m) ui("level", { mic: 0, out: 0 });
+}
+overlay.onVoice = (mode) => {
+  if (mode === "muted") setMuted(true);
+  else if (mode === "live") { if (wake.muted) setMuted(false); ui("speech_start"); ui("level", { mic: 0.05, out: 0 }); }
+};
+overlay.onClientMessage = (m) => { if (m.type === "stop") { askEpoch++; stopSpeaking(); jarvis.stop(); } };
+
 // ---------- Aktionen (Soundboard und Sprache) ----------
 function runAction(a, who = "") {
   switch (a) {
@@ -154,6 +187,7 @@ async function onUtterance(userId, pcm) {
   if (!text) return;
   log(`${user?.username ?? userId}: ${text}`);
   const r = wake.hear(text);
+  if (r.woke || r.ask) ui("final", { text });
   if (r.woke && !r.ask) { push({ state: "listening", caption: "Ja?", kind: "idle" }); stopSpeaking(); say("Ja?"); return; }
   const cmd = r.ask ? parseBackendCommand(r.ask) : null;
   if (cmd?.query) { say(`Ich nutze ${jarvis.activeLabel || "ein unbekanntes Backend"}.`); return; }
@@ -163,14 +197,38 @@ async function onUtterance(userId, pcm) {
   else if (!wake.awake && !wake.muted) push({ user: text });
 }
 
+// Weckwort gehört: sofort leuchten und zuhören, noch bevor der Satz zu Ende ist.
+function onWakeHeard() {
+  log("Weckwort erkannt");
+  stopSpeaking(); wake.arm();
+  push({ state: "listening", caption: "Ich höre zu …", kind: "idle" });
+  ui("speech_start"); ui("partial", { text: "" });
+  let k = 0; const t = setInterval(() => { ui("level", { mic: Math.max(0.25, 0.95 - k * 0.07), out: 0 }); if (++k > 12) clearInterval(t); }, 50);
+}
 function listen(conn) {
   conn.receiver.speaking.on("start", (userId) => {
     if (busyUsers.has(userId) || userId === client.user.id) return;
     busyUsers.add(userId);
-    const opus = conn.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.AfterSilence, duration: 900 } });
+    const mine = allowedList().includes(userId);
+    const opus = conn.receiver.subscribe(userId, { end: { behavior: EndBehaviorType.AfterSilence, duration: 650 } });
     let dec = decoders.get(userId); if (!dec) decoders.set(userId, dec = new OpusEncoder(48000, 2));
     const chunks = [];
-    opus.on("data", (packet) => { try { chunks.push(dec.decode(packet)); } catch { /* beschädigtes Paket */ } if (chunks.length > 1500) opus.destroy(); });
+    let early = false, inflight = false, lastCheck = 0, lastLevel = 0;
+    if (mine && !wake.muted) ui("speech_start");
+    opus.on("data", (packet) => {
+      let frame; try { frame = dec.decode(packet); chunks.push(frame); } catch { return; }   // beschädigtes Paket
+      if (chunks.length > 1500) { opus.destroy(); return; }
+      if (!mine || wake.muted) return;
+      const now = Date.now();
+      if (now - lastLevel > 60) { lastLevel = now; const lv = Math.min(1, rms16(frame) * 4); ui("level", { mic: wake.awake || early ? lv : lv * 0.2, out: 0 }); }
+      if (!wake.awake && !early && !inflight && now - lastCheck > 450 && chunks.length > 45) {   // ab ca. 0,9 s alle 0,45 s nach dem Weckwort suchen
+        lastCheck = now; inflight = true;
+        const pcm = stereo48ToMono16(Buffer.concat(chunks));
+        stt(pcm.subarray(Math.max(0, pcm.length - 16000 * 2 * 4)))
+          .then((t) => { if (!early && !wake.awake && wakeWord(t)) { early = true; onWakeHeard(); } })
+          .catch(() => {}).finally(() => { inflight = false; });
+      }
+    });
     opus.on("end", () => {
       busyUsers.delete(userId);
       const pcm = stereo48ToMono16(Buffer.concat(chunks));

@@ -20,7 +20,8 @@ export function loadConfig() {
     try { writeFileSync(CONFIG_FILE, JSON.stringify({ ...file, activitySecret }, null, 1)); chmodSync(CONFIG_FILE, 0o600); } catch { /* */ }
   }
   return {
-    clientId, activitySecret,
+    clientId, activitySecret, clientSecret: process.env.DISCORD_CLIENT_SECRET || file.clientSecret || "",
+    whisperUrl: process.env.JARVIS_DISCORD_WHISPER_URL || file.whisperUrl || "http://127.0.0.1:7792",
     token,
     guildId: process.env.DISCORD_GUILD_ID || file.guildId || "",
     channel: process.env.DISCORD_CHANNEL || file.channel || "Musik",
