@@ -20,5 +20,5 @@ Ein Bot, der in einem Sprachkanal zuhört, auf **„Hey Jarvis“** wartet, die 
 ## Bedienung
 
 - Nur Sätze mit **„Hey Jarvis, …“** werden beantwortet. Sagst du nur „Hey Jarvis“, zählt der nächste Satz (8 s). Wer ein Gesprächsfenster ohne Weckwort will, setzt `activeSeconds` (z. B. 25) in `discord.json`.
-- Soundboard-Tasten (`sounds.mjs`): **Mute Toggle** (stumm/zuhören), **Chat beenden**, **Jarvis stopp** (Antwort abbrechen), **Neuer Chat**, **Hey Jarvis** (aufwecken). Der Bot sieht sie über das Gateway-Ereignis `VOICE_CHANNEL_EFFECT_SEND` und zeigt die Zuordnung im Overlay an.
+- Soundboard-Tasten (`sounds.mjs`): **Mute Toggle** (stumm/zuhören), **Chat beenden**, **Jarvis stopp** (Antwort abbrechen), **Neuer Chat**, **Backend wechseln** (nächstes bereites Backend: OpenCode, Hermes, Claude, Codex), **Hey Jarvis** (aufwecken). Per Sprache geht es auch: „Hey Jarvis, wechsel zu Claude“, „Hey Jarvis, nächstes Backend“, „Hey Jarvis, welches Backend?“. Nach dem Wechsel beginnt ein neues Gespräch, das Overlay zeigt das aktive Backend im Abzeichen. Der Bot sieht sie über das Gateway-Ereignis `VOICE_CHANNEL_EFFECT_SEND` und zeigt die Zuordnung im Overlay an.
 - Tests: `npm test`. Overlay ohne Discord ansehen: `node overlay-demo.mjs`.

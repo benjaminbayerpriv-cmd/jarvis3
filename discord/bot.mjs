@@ -9,6 +9,7 @@ const { OpusEncoder } = opus;
 import { Readable } from "node:stream";
 import { loadConfig } from "./config.mjs";
 import { Wake, worthAnswering } from "./wake.mjs";
+import { parseBackendCommand, nextBackend } from "./backend.mjs";
 import { SOUNDS, actionFor } from "./sounds.mjs";
 import { JarvisClient } from "./jarvis-client.mjs";
 import { startOverlay } from "./overlay-server.mjs";
@@ -20,7 +21,7 @@ if (!cfg.token) { console.error("Kein Bot-Token. Lege ~/.jarvis3/discord.json mi
 
 // ---------- Zustand und Overlay ----------
 const wake = new Wake({ activeMs: cfg.activeSeconds * 1000 });
-const view = { type: "state", state: "sleeping", caption: "", kind: "idle", muted: false, level: 0, sounds: SOUNDS, flash: null, user: "" };
+const view = { type: "state", state: "sleeping", caption: "", kind: "idle", muted: false, backend: "", level: 0, sounds: SOUNDS, flash: null, user: "" };
 const overlay = startOverlay(cfg.overlayPort, () => view, { secret: cfg.activitySecret, clientId: cfg.clientId });
 let flashTimer;
 function push(patch = {}) {
@@ -38,6 +39,7 @@ function flash(sound, who) {
 // ---------- Jarvis, Sprache ----------
 const jarvis = new JarvisClient(cfg.daemon, log);
 const voiceUrl = cfg.voiceService;
+jarvis.onBackend = () => push({ backend: jarvis.activeLabel });
 async function stt(pcm16k) {
   const r = await fetch(`${voiceUrl}/stt`, { method: "POST", body: pcm16k });
   if (!r.ok) throw new Error(`STT ${r.status}`);
@@ -107,6 +109,18 @@ async function ask(text) {
   }
 }
 
+// ---------- Backend wechseln ----------
+function switchBackend(id) {
+  const b = jarvis.backends[id];
+  if (!b) { say("Das Backend kenne ich nicht."); return; }
+  if (b.status !== "ready") { say(`${b.label} ist nicht bereit.`); return; }
+  if (id === jarvis.active) { say(`Ich nutze schon ${b.label}.`); return; }
+  askEpoch++; stopSpeaking();
+  if (!jarvis.setBackend(id)) { say("Ich komme gerade nicht an Jarvis heran."); return; }
+  push({ backend: b.label, caption: `Backend: ${b.label}`, kind: "idle" }); wake.arm();
+  log(`Backend: ${b.label}`); say(`Jetzt mit ${b.label}. Neues Gespräch.`);
+}
+
 // ---------- Aktionen (Soundboard und Sprache) ----------
 function runAction(a, who = "") {
   switch (a) {
@@ -117,6 +131,7 @@ function runAction(a, who = "") {
     case "end": askEpoch++; stopSpeaking(); jarvis.stop(); wake.end(); push({ state: "sleeping", caption: "", kind: "idle" }); say("Gespräch beendet. Sag Hey Jarvis, wenn du mich brauchst."); break;
     case "interrupt": askEpoch++; stopSpeaking(); jarvis.stop(); push({ state: wake.awake ? "listening" : "sleeping", caption: "", kind: "idle" }); break;
     case "new": askEpoch++; stopSpeaking(); jarvis.newChat(); wake.arm(); push({ state: "listening", caption: "Neues Gespräch", kind: "idle" }); say("Neues Gespräch. Ich höre zu."); break;
+    case "backend": { const n = nextBackend(jarvis.active, jarvis.backends); if (n) switchBackend(n); else say("Es ist kein weiteres Backend bereit."); break; }
     case "wake": wake.muted = false; wake.extend(); wake.arm(); push({ muted: false, state: "listening", caption: "", kind: "idle" }); say("Ja?"); break;
   }
 }
@@ -140,6 +155,10 @@ async function onUtterance(userId, pcm) {
   log(`${user?.username ?? userId}: ${text}`);
   const r = wake.hear(text);
   if (r.woke && !r.ask) { push({ state: "listening", caption: "Ja?", kind: "idle" }); stopSpeaking(); say("Ja?"); return; }
+  const cmd = r.ask ? parseBackendCommand(r.ask) : null;
+  if (cmd?.query) { say(`Ich nutze ${jarvis.activeLabel || "ein unbekanntes Backend"}.`); return; }
+  if (cmd?.next) { runAction("backend", ""); return; }
+  if (cmd?.backend) { switchBackend(cmd.backend); return; }
   if (r.ask) ask(r.ask);
   else if (!wake.awake && !wake.muted) push({ user: text });
 }
@@ -191,10 +210,10 @@ async function refreshSounds() {
 client.on(Events.Raw ?? "raw", async (p) => {
   if (p.t !== "VOICE_CHANNEL_EFFECT_SEND" || !p.d?.sound_id) return;
   const id = String(p.d.sound_id);
-  if (!soundNames.has(id)) await refreshSounds();
+  if (!soundNames.has(id)) { await refreshSounds(); if (!soundNames.has(id)) soundNames.set(id, ""); }
   const sound = actionFor(soundNames.get(id));
   const who = (await client.users.fetch(p.d.user_id).catch(() => null))?.username ?? "";
-  log(`Soundboard: ${soundNames.get(id) ?? id}${sound ? ` -> ${sound.action}` : " (keine Aktion)"}`);
+  if (sound) log(`Soundboard: ${sound.name} -> ${sound.action}`);
   if (sound) { flash(sound, who); runAction(sound.action, who); }
 });
 

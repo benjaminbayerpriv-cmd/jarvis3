@@ -4,11 +4,11 @@ const STYLE = "[Antwort wird im Discord-Sprachkanal vorgelesen: antworte kurz, i
 
 /** Verbindung zum Jarvis-Daemon (/ui). Eine Chat-Sitzung pro Bot; ask() liefert die Antwort als Textstrom. */
 export class JarvisClient {
-  constructor(url, log = console.log) { this.url = url; this.log = log; this.ws = null; this.session = null; this.turn = null; this.closed = false; }
+  constructor(url, log = console.log) { this.url = url; this.log = log; this.ws = null; this.session = null; this.turn = null; this.closed = false; this.backends = {}; this.active = ""; this.onBackend = null; }
   connect() {
     return new Promise((resolve) => {
       const ws = this.ws = new WebSocket(this.url);
-      ws.on("open", () => { this.log("Jarvis-Daemon verbunden"); resolve(true); });
+      ws.on("open", () => { this.log("Jarvis-Daemon verbunden"); try { ws.send(JSON.stringify({ type: "backend_get" })); } catch { /* */ } resolve(true); });
       ws.on("message", (raw) => { try { this.onMessage(JSON.parse(String(raw))); } catch { /* ignorieren */ } });
       ws.on("close", () => { if (!this.closed) setTimeout(() => this.connect(), 2000); });
       ws.on("error", () => resolve(false));
@@ -16,6 +16,7 @@ export class JarvisClient {
   }
   get ready() { return this.ws?.readyState === WebSocket.OPEN; }
   onMessage(m) {
+    if (m.type === "backend" && m.backends) { this.backends = m.backends; this.active = m.active ?? ""; this.onBackend?.(this.active, this.backends); return; }
     if (m.type === "session" && this.turn && !this.session && m.id) this.session = m.id;
     if (this.turn && !this.session && typeof m.session === "string" && m.type === "delta") this.session = m.session;
     const t = this.turn;
@@ -42,6 +43,14 @@ export class JarvisClient {
     });
   }
   stop() { const t = this.turn; if (t) { try { this.ws?.send(JSON.stringify({ type: "stop" })); } catch { /* */ } t.finish(); } }
+  get activeLabel() { return this.backends[this.active]?.label ?? this.active; }
+  /** Wechselt das Backend; Sitzungen gehören zu einem Backend, also beginnt danach ein neues Gespräch. */
+  setBackend(id) {
+    if (!this.ready) return false;
+    this.stop(); this.session = null;
+    this.ws.send(JSON.stringify({ type: "backend_set", backend: id })); this.ws.send(JSON.stringify({ type: "new" }));
+    return true;
+  }
   newChat() { this.stop(); this.session = null; try { this.ws?.send(JSON.stringify({ type: "new" })); } catch { /* */ } }
   close() { this.closed = true; this.ws?.close(); }
 }

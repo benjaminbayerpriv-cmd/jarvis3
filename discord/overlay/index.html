@@ -56,7 +56,7 @@
     }
     function apply(m) {
       build(m.sounds ?? []);
-      live.dataset.state = m.state; $("#badge").textContent = "Live · " + (LABEL[m.state] ?? m.state);
+      live.dataset.state = m.state; $("#badge").textContent = "Live · " + (LABEL[m.state] ?? m.state) + (m.backend ? " · " + m.backend : "");
       const idle = { sleeping: "Sag „Hey Jarvis“", listening: "Ich höre zu …", muted: "Stumm – ich höre nicht zu", thinking: "", speaking: "" }[m.state] ?? "";
       cap.textContent = m.caption || idle; cap.classList.toggle("user", m.kind === "user");
       target = m.state === "speaking" ? m.level : m.state === "listening" ? .12 : 0;
