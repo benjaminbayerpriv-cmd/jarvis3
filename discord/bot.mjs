@@ -47,14 +47,14 @@ const jarvis = new JarvisClient(cfg.daemon, log);
 const voiceUrl = cfg.voiceService;
 jarvis.onBackend = () => push({ backend: jarvis.activeLabel });
 let whisperOk = true;
-async function stt(pcm16k) {
+async function stt(pcm16k, fast = false) {
   if (whisperOk) {     // whisper.cpp (Metal) ist deutlich schneller als der CPU-Weg im Sprachdienst
     try {
       const form = new FormData();
       form.append("file", new Blob([wav16(pcm16k)], { type: "audio/wav" }), "a.wav");
       form.append("response_format", "json"); form.append("language", "de"); form.append("temperature", "0");
       form.append("prompt", "Hey Jarvis. Jarvis, Discord, Claude, GitHub, Soundboard.");
-      const w = await fetch(`${cfg.whisperUrl}/inference`, { method: "POST", body: form, signal: AbortSignal.timeout(15000) });
+      const w = await fetch(`${fast ? cfg.whisperFastUrl : cfg.whisperUrl}/inference`, { method: "POST", body: form, signal: AbortSignal.timeout(15000) });
       if (w.ok) return String((await w.json()).text ?? "").replace(/\[[^\]]*\]/g, "").trim();
     } catch { whisperOk = false; log("whisper-server nicht erreichbar, nutze den Sprachdienst"); setTimeout(() => { whisperOk = true; }, 30000); }
   }
@@ -183,7 +183,9 @@ async function onUtterance(userId, pcm) {
   const allowed = cfg.allowedUsers.length ? cfg.allowedUsers : [guild?.ownerId];
   if (!allowed.includes(userId)) { if (!warned.has(userId)) { warned.add(userId); log(`Ignoriere ${user?.username ?? userId} (${userId}): nicht in allowedUsers`); } return; }
   let text;
+  const t0 = Date.now();
   try { text = await stt(pcm); } catch (e) { log("Erkennung fehlgeschlagen:", e.message); return; }
+  log(`Erkennung ${Date.now() - t0} ms für ${(pcm.length / 32000).toFixed(1)} s Audio`);
   if (!text) return;
   log(`${user?.username ?? userId}: ${text}`);
   const r = wake.hear(text);
@@ -224,7 +226,7 @@ function listen(conn) {
       if (!wake.awake && !early && !inflight && now - lastCheck > 450 && chunks.length > 45) {   // ab ca. 0,9 s alle 0,45 s nach dem Weckwort suchen
         lastCheck = now; inflight = true;
         const pcm = stereo48ToMono16(Buffer.concat(chunks));
-        stt(pcm.subarray(Math.max(0, pcm.length - 16000 * 2 * 4)))
+        stt(pcm.subarray(Math.max(0, pcm.length - 16000 * 2 * 4)), true)
           .then((t) => { if (!early && !wake.awake && wakeWord(t)) { early = true; onWakeHeard(); } })
           .catch(() => {}).finally(() => { inflight = false; });
       }

@@ -43,7 +43,10 @@ if (inDiscord) {
     const sdk = new DiscordSDK(clientId);
     await sdk.ready();
     let code = "";
-    if (hasSecret) { try { ({ code } = await sdk.commands.authorize({ client_id: clientId, response_type: "code", state: "", prompt: "none", scope: ["identify"] })); } catch (e) { console.warn("authorize:", e); } }
+    if (hasSecret) {
+      const ask = (prompt) => sdk.commands.authorize({ client_id: clientId, response_type: "code", state: "", ...(prompt ? { prompt } : {}), scope: ["identify"] });
+      try { ({ code } = await ask("none")); } catch { try { ({ code } = await ask("")); } catch (e) { console.warn("authorize:", e); } }   // beim ersten Mal fragt Discord einmal nach
+    }
     const me = await (await fetch("api/token", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) })).json();
     token = me.token ?? "";
     if (token) startPresence(me);

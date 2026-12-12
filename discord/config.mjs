@@ -21,6 +21,7 @@ export function loadConfig() {
   }
   return {
     clientId, activitySecret, clientSecret: process.env.DISCORD_CLIENT_SECRET || file.clientSecret || "",
+    whisperFastUrl: process.env.JARVIS_DISCORD_WHISPER_FAST_URL || file.whisperFastUrl || "http://127.0.0.1:7793",
     whisperUrl: process.env.JARVIS_DISCORD_WHISPER_URL || file.whisperUrl || "http://127.0.0.1:7792",
     token,
     guildId: process.env.DISCORD_GUILD_ID || file.guildId || "",
