@@ -14,6 +14,7 @@ export function startOverlay(port, snapshot, { secret = "", clientId = "" } = {}
     try {
       const url = new URL(req.url, "http://x");
       let path = url.pathname;
+      if (req.headers["cf-connecting-ip"]) console.log("Tunnel-Anfrage:", req.method, path.replace(secret, "<geheim>"));
       // Lokal (127.0.0.1) ohne Pfadgeheimnis; über den Tunnel nur unter /<secret>/ (sonst 404).
       const local = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? "") && !req.headers["cf-connecting-ip"];
       if (secret && path.startsWith(`/${secret}`)) path = path.slice(secret.length + 1) || "/";
