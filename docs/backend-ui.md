@@ -29,7 +29,7 @@ Jedes andere Gateway (Heimnetz oder Internet) kann konfiguriert werden, wird abe
 
 ## Schlüsselablage: was zutrifft
 
-Dateien in `~/.jarvis3/backend/` (Verzeichnis 0700, Datei 0600), geschützt durch Dateirechte, **nicht verschlüsselt**, kein Schlüsselbund, Windows noch nicht unterstützt. Der Modellanbieter-Schlüssel wird Hermes beim Start über eine Umgebungsvariable übergeben; im erzeugten YAML steht nur ein Verweis. Das haben `real-daemon-check.ts` (Rechte 600, kein Schlüsselwert im YAML oder in Nachrichten) bestätigt. Ändert sich die Ablage in core, müssen `KEY_STORAGE_NOTE`/`PROVIDER_KEY_NOTE` in `backends.js` mitgeändert werden.
+Dateien in `~/.jarvis3/backend/` (Verzeichnis 0700, Datei 0600), geschützt durch Dateirechte, **nicht verschlüsselt**, kein Schlüsselbund. Unter Windows sperrt eine Zugriffsliste (`icacls`) das Verzeichnis für alle außer dem angemeldeten Benutzer. Der Modellanbieter-Schlüssel wird Hermes beim Start über eine Umgebungsvariable übergeben; im erzeugten YAML steht nur ein Verweis. Das haben `real-daemon-check.ts` (Rechte 600, kein Schlüsselwert im YAML oder in Nachrichten) bestätigt. Ändert sich die Ablage in core, müssen `KEY_STORAGE_NOTE`/`PROVIDER_KEY_NOTE` in `backends.js` mitgeändert werden.
 
 ## Vertragsprüfung
 

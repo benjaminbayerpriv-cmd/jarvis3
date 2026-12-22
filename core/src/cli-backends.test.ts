@@ -29,7 +29,7 @@ test("Chats, Verlauf und Einstellungen bleiben nach Neustart erhalten, Dateien n
   expect(again.messages(id).map(m => [m.role, m.text])).toEqual([["user", "Hallo"], ["assistant", "Hi"]]);
   expect(again.configs.claude).toEqual({ model: "sonnet", files: "read", effort: "high", adopt: false });
   expect(again.configs.codex).toEqual({ model: "", files: "none", effort: "", adopt: false });
-  for (const f of readdirSync(join(home, "backend"))) expect(statSync(join(home, "backend", f)).mode & 0o077).toBe(0);
+  for (const f of readdirSync(join(home, "backend"))) if (process.platform !== "win32") expect(statSync(join(home, "backend", f)).mode & 0o077).toBe(0);   // Windows: Zugriffsliste, siehe backend-config.test.ts
 });
 
 test("Umbenennen, Löschen (inkl. Verlauf), unbekannte Chats, ungültige Einstellungen", () => {

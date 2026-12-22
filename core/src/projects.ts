@@ -66,7 +66,7 @@ export class Projects {
 
   data(): ProjectData {
     return { projects: [...this.projects.values()].sort((a, b) => a.created - b.created),
-      chats: [...this.chats.values()].sort((a, b) => b.updated - a.updated), root: relative(homedir(), this.root) };
+      chats: [...this.chats.values()].sort((a, b) => b.updated - a.updated), root: relative(homedir(), this.root).replace(/\\/g, "/") };
   }
   project(id: string | null | undefined) { return id ? this.projects.get(id) : undefined; }
   chat(id: string) { return this.chats.get(id); }
@@ -162,6 +162,13 @@ export class Projects {
     return changed;
   }
 
+  /** Chat wurde gelöscht: Zuordnung samt Ordner entfernen. */
+  removeChat(chatId: string): boolean {
+    const c = this.chat(chatId);
+    if (!c) return false;
+    rmSync(this.chatDir(c), { recursive: true, force: true });
+    return this.chats.delete(chatId);
+  }
   markAnalyzed(chatId: string) {
     const c = this.chat(chatId);
     if (c && !c.analyzed) { c.analyzed = true; this.writeChat(c); }

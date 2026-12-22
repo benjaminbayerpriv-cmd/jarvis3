@@ -32,7 +32,7 @@
 // externen Gateway lehnt der Daemon Modellserver-Adresse und Anbieter-Schlüssel ab: sie müssen dort eingerichtet sein; dort müssen auch
 // Werkzeugregeln und Not-Aus separat eingerichtet werden.
 // Schlüsselablage (tatsächlicher Stand): ~/.jarvis3/backend/, Verzeichnis 0700, Datei 0600; keine Verschlüsselung, kein Schlüsselbund,
-// Windows noch nicht unterstützt. Der Anbieter-Schlüssel wird beim Start per Umgebungsvariable an Hermes übergeben (im YAML nur ein Verweis).
+// unter Windows per Zugriffsliste nur für den Benutzer. Der Anbieter-Schlüssel wird beim Start per Umgebungsvariable an Hermes übergeben (im YAML nur ein Verweis).
 //
 // API-Schlüssel: nur als Passwortfeld, nie in Attributen, localStorage, Protokollen oder Fehlermeldungen (redact()).
 
@@ -205,7 +205,7 @@ export function redact(value, depth = 0) {
 export const keyStatus = keySet => (keySet ? "Gespeichert (wird nie angezeigt)" : "Nicht gesetzt");
 
 /** Wahrheitsgemäßer Hinweis zur Ablage des Server-Schlüssels (Stand PR #63): Dateirechte, keine Verschlüsselung, kein Windows. */
-export const KEY_STORAGE_NOTE = "Liegt als Datei in ~/.jarvis3/backend/ und ist durch Dateirechte (nur dein Benutzer) geschützt, nicht verschlüsselt. Windows wird noch nicht unterstützt. Der Schlüssel wird nie wieder angezeigt.";
+export const KEY_STORAGE_NOTE = "Liegt als Datei in ~/.jarvis3/backend/ und ist durch Dateirechte (nur dein Benutzer) geschützt, nicht verschlüsselt. Der Schlüssel wird nie wieder angezeigt.";
 export const PROVIDER_KEY_NOTE = KEY_STORAGE_NOTE + " Hermes bekommt ihn beim Start über eine Umgebungsvariable.";
 
 // ----- Limit-Anzeige (Rest-Kontingent) -----

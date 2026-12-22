@@ -37,7 +37,7 @@ test("Codex rateLimits (aufgezeichnet): 5-Std- und Wochenfenster, Plan, Limit er
 });
 
 const script = (body: string) => { const dir = mkdtempSync(join(tmpdir(), "lim-")), p = join(dir, "x"); writeFileSync(p, `#!/bin/sh\n${body}\n`); chmodSync(p, 0o755); return p; };
-test("Ersatzprogramme: Claude liefert /usage, Codex antwortet auf initialize und rateLimits/read; Fehler und fehlende Programme sind ok:false", async () => {
+test.if(process.platform !== "win32")("Ersatzprogramme: Claude liefert /usage, Codex antwortet auf initialize und rateLimits/read; Fehler und fehlende Programme sind ok:false", async () => {
   const c = await readClaudeLimits(script(`cat <<'EOF'\n{"type":"result","result":"Current session: 42% used · resets 5pm"}\nEOF`));
   expect(c).toMatchObject({ kind: "claude", ok: true, windows: [{ usedPercent: 42, resetText: "17:00" }] });
   expect((await readClaudeLimits(script(`echo '{"result":"nichts"}'`))).ok).toBe(false);

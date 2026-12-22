@@ -1,5 +1,6 @@
 // OpenCode als Gehirn: Modellliste, headless Server, Sitzungen und Token-Stream.
 import { join } from "node:path";
+import { killTree } from "./cli-agents";
 import { recordError } from "./errorlog";
 import { estimateTokens, recordUsage, usageFromInfo } from "./usage";
 
@@ -48,18 +49,40 @@ export class OpenCode {
     this.url = `http://127.0.0.1:${port}`;
   }
 
-  async start() {
-    if (await this.healthy()) { this.listen(); return; } // läuft schon (z. B. nach Daemon-Neustart)
+  private launchedAt = 0;
+  private stopped = false;
+
+  private launch() {
+    this.launchedAt = Date.now();
     this.proc = Bun.spawn(["opencode", "serve", "--port", String(this.port), "--hostname", "127.0.0.1"],
       { cwd: this.workspace, stdout: "ignore", stderr: "inherit",
         // Skills nur aus dem Jarvis-Arbeitsordner (Erweiterungen): ~/.claude/skills & Co. würden sonst alle automatisch in jede Anfrage geladen
         env: { ...process.env, OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1", OPENCODE_DISABLE_EXTERNAL_SKILLS: "1" } });
+  }
+
+  async start() {
+    if (await this.healthy()) { this.listen(); return; } // läuft schon (z. B. nach Daemon-Neustart)
+    this.launch();
     for (let i = 0; i < 60 && !(await this.healthy()); i++) await Bun.sleep(250);
     if (!(await this.healthy())) throw new Error("opencode serve startet nicht");
     this.listen();
   }
 
-  stop() { this.proc?.kill(); }
+  private killProc() {
+    if (!this.proc || this.proc.exitCode !== null) return;
+    if (process.platform === "win32") killTree(this.proc.pid); else this.proc.kill();   // Windows: „opencode“ ist eine .cmd-Hülle, der Server ihr Kindprozess
+  }
+  stop() { this.stopped = true; this.killProc(); }
+
+  /** OpenCode ist im Betrieb abgestürzt oder beendet worden: neu starten (höchstens alle 20 s), sonst bliebe Jarvis bis zum Neustart stumm. */
+  private async revive() {
+    if (this.stopped || Date.now() - this.launchedAt < 20_000 || await this.healthy()) return;
+    this.onLog("OpenCode nicht erreichbar -> starte es neu");
+    this.killProc();
+    try { this.launch(); } catch (error) {
+      recordError({ category: "model", source: "opencode/restart", message: "OpenCode konnte nicht neu gestartet werden", error });
+    }
+  }
 
   async healthy() {
     try { return (await fetch(`${this.url}/global/health`)).ok; } catch { return false; }
@@ -68,7 +91,9 @@ export class OpenCode {
   async createSession(title = "Jarvis"): Promise<string> {
     const r = await fetch(`${this.url}/session`, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ title }) });
-    return (await r.json()).id;
+    const id = r.ok ? (await r.json())?.id : undefined;
+    if (typeof id !== "string") throw new Error(`OpenCode konnte keinen Chat anlegen (${r.status})`);
+    return id;
   }
 
   /** Eine Frage ohne Nutzer-Sichtbarkeit beantworten (z. B. Projektzuordnung). Liefert nur den Text. */
@@ -141,9 +166,12 @@ export class OpenCode {
    * sonst würde das späte "idle" des abgebrochenen Laufs den NÄCHSTEN Lauf beenden, bevor dessen Text ankommt.
    */
   async abort(session: string, wait = true) {
-    await fetch(`${this.url}/session/${session}/abort`, { method: "POST" }).catch(() => {});
-    this.listeners.get(session)?.({ kind: "done", aborted: true });
+    // Zuhörer zuerst abmelden: OpenCode meldet „idle“ schon während des Abbruchs. Als normales Ende gewertet, sah das wie eine
+    // leere Antwort aus und Jarvis fragte nach dem Stopp sofort ein anderes Modell.
+    const listener = this.listeners.get(session);
     this.listeners.delete(session);
+    await fetch(`${this.url}/session/${session}/abort`, { method: "POST" }).catch(() => {});
+    listener?.({ kind: "done", aborted: true });
     this.finishRun(session);
     if (wait) await this.idle(session);
   }
@@ -195,6 +223,7 @@ export class OpenCode {
           this.lastStreamError = Date.now();
           recordError({ category: "model", source: "opencode/event-stream", message: "OpenCode-Ereignisstrom unterbrochen", error, context: { url: this.url } });
         }
+        await this.revive();
       }
       await Bun.sleep(500);
     }

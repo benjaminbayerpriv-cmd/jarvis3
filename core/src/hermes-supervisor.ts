@@ -2,6 +2,7 @@ import { connect } from "node:net";
 import { defaultHome, setupHome } from "./hermes-tools";
 import { Hermes, hermesUrl, managedGateway } from "./hermes";
 import type { BackendConfig } from "./backend-config";
+import { killTree } from "./cli-agents";
 
 // Startet ausschließlich einen eigenen Prozess und verbindet sich nie mit einem fremd belegten Port.
 export class HermesSupervisor {
@@ -48,5 +49,5 @@ export class HermesSupervisor {
     }
     this.stop(); throw new Error("Verwalteter Hermes-Server antwortet nicht");
   }
-  stop() { this.proc?.kill(); this.proc = undefined; this.startedUrl = ""; }
+  stop() { if (this.proc && this.proc.exitCode === null) { if (process.platform === "win32") killTree(this.proc.pid); else this.proc.kill(); } this.proc = undefined; this.startedUrl = ""; }
 }

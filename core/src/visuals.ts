@@ -118,9 +118,11 @@ const HTML_CSP = `default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' $
 
 /** HTTP-Antwort für /visual/<id>/<datei> */
 export function serveVisual(path: string): Response {
-  const [, id, file] = path.match(/^\/visual\/([^/]+)\/([^/]+)$/) ?? [];
-  if (!id || !validId(id) || !file || basename(file) !== file || file.startsWith(".")) return new Response("nicht gefunden", { status: 404 });
-  const full = join(dirOf(id), decodeURIComponent(file));
+  const [, id, raw] = path.match(/^\/visual\/([^/]+)\/([^/]+)$/) ?? [];
+  let file = ""; try { file = decodeURIComponent(raw ?? ""); } catch { /* ungültige Kodierung */ }
+  // erst dekodieren, dann prüfen: sonst führt „..%2F“ aus dem Ordner heraus
+  if (!id || !validId(id) || !file || /[\\/:\0]/.test(file) || basename(file) !== file || file.startsWith(".")) return new Response("nicht gefunden", { status: 404 });
+  const full = join(dirOf(id), file);
   if (!existsSync(full)) return new Response("nicht gefunden", { status: 404 });
   const ext = extname(full).toLowerCase();
   const headers: Record<string, string> = { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": "max-age=31536000, immutable",

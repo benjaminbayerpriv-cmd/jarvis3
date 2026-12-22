@@ -19,7 +19,7 @@ test.if(process.env.JARVIS_TEST_REAL_HERMES === "1")("Daemon und echtes Hermes m
     return Response.json({id:"cmpl-test",object:"chat.completion",created:1,model:"test",choices:[{index:0,message:{role:"assistant",content:answer},finish_reason:"stop"}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}});
   }});
   const gateway=freePort(), port=freePort();
-  const proc=Bun.spawn([process.execPath,"run","src/index.ts"],{cwd:import.meta.dir+"/..",stdout:"ignore",stderr:"ignore",env:{...process.env,HOME:root,PATH:`${bin}:${process.env.PATH}`,JARVIS_HERMES_HOME:join(root,"hermes"),JARVIS_NO_SIDECAR:"1",JARVIS_PORT:String(port),JARVIS_OPENCODE_PORT:String(oc.port),HTTP_PROXY:"http://127.0.0.1:1",HTTPS_PROXY:"http://127.0.0.1:1",ALL_PROXY:"http://127.0.0.1:1",NO_PROXY:"localhost,127.0.0.1,::1"}});
+  const proc=Bun.spawn([process.execPath,"run","src/index.ts"],{cwd:import.meta.dir+"/..",stdout:"ignore",stderr:"ignore",env:{...process.env,HOME:root,USERPROFILE:root,PATH:`${bin}:${process.env.PATH}`,JARVIS_HERMES_HOME:join(root,"hermes"),JARVIS_NO_SIDECAR:"1",JARVIS_PORT:String(port),JARVIS_OPENCODE_PORT:String(oc.port),HTTP_PROXY:"http://127.0.0.1:1",HTTPS_PROXY:"http://127.0.0.1:1",ALL_PROXY:"http://127.0.0.1:1",NO_PROXY:"localhost,127.0.0.1,::1"}});
   let ws:WebSocket|undefined;
   try {
     for(let i=0;i<100;i++){try{if((await fetch(`http://127.0.0.1:${port}/health`)).ok)break;}catch{} await Bun.sleep(50);}

@@ -192,6 +192,7 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
 
         for number, expected in [(4, "bildschirm"), (3, "nachricht"), (6, "timer")]:
+            await asyncio.sleep(0.05)  # Windows: time.monotonic springt in 16-ms-Schritten, sonst gilt das vorige "final" als neues
             since = time.monotonic()
             voice_end, drained = audio.feed(wav(number))
             await client.wait("speech_start", since)

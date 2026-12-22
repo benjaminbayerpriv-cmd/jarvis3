@@ -1,7 +1,7 @@
 // jarvisd – Kern-Daemon. UI (Tauri) und Chrome-Erweiterung verbinden sich hierher.
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { mkdirSync, existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
+import { copyFileSync, mkdirSync, existsSync, readFileSync, renameSync, writeFileSync, unlinkSync } from "node:fs";
 import type { ServerWebSocket } from "bun";
 import { OpenCode, listModels, type ModelInfo, type BrainEvent, type PromptImage } from "./opencode";
 import { Desktop } from "./desktop";
@@ -55,10 +55,24 @@ try {
 } catch (error) {
   recordError({ category: "daemon", source: "jarvisd/settings", message: "Einstellungen konnten nicht gelesen werden", error });
 }
-const save = () => writeFileSync(SETTINGS, JSON.stringify(settings, null, 2));
-let chatMeta: Record<string, ChatMeta> = existsSync(CHAT_META) ? JSON.parse(readFileSync(CHAT_META, "utf8")) : {};
-let chatFolders: string[] = existsSync(CHAT_FOLDERS) ? JSON.parse(readFileSync(CHAT_FOLDERS, "utf8")) : [];
-const saveChatMeta = () => writeFileSync(CHAT_META, JSON.stringify(chatMeta, null, 2));
+// Erst daneben schreiben, dann umbenennen: ein Absturz mitten im Schreiben hinterlässt keine halbe Datei
+const writeJson = (file: string, value: unknown) => { writeFileSync(`${file}.tmp`, JSON.stringify(value, null, 2)); renameSync(`${file}.tmp`, file); };
+/** Liest eine JSON-Datei; ist sie kaputt, wird sie als .defekt gesichert und der Ersatzwert benutzt (früher startete jarvisd dann gar nicht). */
+function readJson<T>(file: string, fallback: T): T {
+  try {
+    const value = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : fallback;
+    if (!value || typeof value !== "object" || Array.isArray(value) !== Array.isArray(fallback)) throw new Error("unerwarteter Inhalt");
+    return value;
+  } catch (error) {
+    recordError({ category: "daemon", source: "jarvisd/read-json", message: "Datei konnte nicht gelesen werden", error, context: { file } });
+    try { copyFileSync(file, `${file}.defekt`); } catch { /* keine Sicherung möglich */ }
+    return fallback;
+  }
+}
+const save = () => writeJson(SETTINGS, settings);
+let chatMeta = readJson<Record<string, ChatMeta>>(CHAT_META, {});
+let chatFolders = readJson<string[]>(CHAT_FOLDERS, []);
+const saveChatMeta = () => writeJson(CHAT_META, chatMeta);
 
 // OpenCode-Arbeitsordner mit Jarvis-MCP und voller Autonomie (Nutzerentscheidung).
 const workspace = join(ROOT, "workspace");
@@ -163,6 +177,7 @@ const haptics = new Haptics({
   strength: () => settings.hapticsStrength,
 });
 const latestRun = new Map<string, number>();
+const stops = new Map<string, number>();   // Chat -> Anzahl der Stopps; ein geplanter neuer Versuch entfällt, wenn der Nutzer inzwischen gestoppt hat
 const runBuffer = new RunBuffer();
 const isBusy = () => !!session && busySessions.has(session);
 let stoppedUntil = 0; // Not-Aus: Werkzeuge kurz sperren
@@ -228,7 +243,9 @@ function armMicWatch() {
       vlog(`Mikrofon ohne Signal -> versuche „${step.name}“`);
       broadcast({ type: "notice", text: `Das Mikrofon lieferte kein Signal – ich versuche „${step.name}“.` });
       configureSpeech(true); broadcast(state()); armMicWatch();
-    } else broadcast({ type: "notice", text: `Kein Mikrofon liefert ein Signal. Prüfe in den macOS-Einstellungen unter Datenschutz & Sicherheit → Mikrofon, ob das Programm, das Jarvis startet, erlaubt ist, und die Eingangslautstärke.` });
+    } else broadcast({ type: "notice", text: process.platform === "win32"
+      ? "Kein Mikrofon liefert ein Signal. Prüfe in den Windows-Einstellungen unter Datenschutz und Sicherheit → Mikrofon, ob Desktop-Apps zugreifen dürfen, und die Eingangslautstärke."
+      : "Kein Mikrofon liefert ein Signal. Prüfe in den macOS-Einstellungen unter Datenschutz & Sicherheit → Mikrofon, ob das Programm, das Jarvis startet, erlaubt ist, und die Eingangslautstärke." });
   }, 7000);
 }
 function restartSidecar(reason: string, force = false) {
@@ -466,6 +483,7 @@ async function abortBackend(id: string) {
 }
 
 // ---------- Verlauf (OpenCode-Sitzungen) ----------
+let brainReady = false;   // vor dem ersten Start von OpenCode ist ein leerer Verlauf kein Fehler
 async function history() {
   try {
     const list = await (await fetch(`${brain.url}/session`)).json() as any[];
@@ -479,7 +497,7 @@ async function history() {
                    project: projects.label(projects.chat(s.id)?.projectId ?? null) }));
     return [...opencodeSessions, ...hermesHistory(), ...cliHistory()].sort((a, b) => b.updated - a.updated);
   } catch (error) {
-    recordError({ category: "model", source: "jarvisd/history", message: "Verlauf von OpenCode nicht abrufbar", error, context: { url: brain.url } });
+    if (brainReady) recordError({ category: "model", source: "jarvisd/history", message: "Verlauf von OpenCode nicht abrufbar", error, context: { url: brain.url } });
     return [...hermesHistory(), ...cliHistory()].sort((a, b) => b.updated - a.updated);
   }
 }
@@ -906,6 +924,14 @@ async function chat(text: string, model = settings.model, spoken = false, tried:
   busySessions.add(sid); runBuffer.start(sid); broadcast(state());
   const emit = (msg: Record<string, unknown>) => { const m = { ...msg, session: sid }; runBuffer.add(sid, m as any); broadcast(m); };
   const started = performance.now();
+  const stopsAtStart = stops.get(sid) ?? 0;
+  /** Vor jedem automatischen neuen Versuch: hat der Nutzer gestoppt oder schon etwas Neues gefragt? */
+  const cancelled = () => {
+    if ((stops.get(sid) ?? 0) === stopsAtStart && latestRun.get(sid) === runId) return false;
+    clearTimeout(ackTimer);
+    if (latestRun.get(sid) === runId) { busySessions.delete(sid); runBuffer.clear(sid); if (activeTurn === turn) activeTurn = undefined; broadcast(state()); }
+    return true;
+  };
   let first = true, switching = false, finished = false, textSeen = false, toolSeen = false, responseText = "", finalSpeech = "";
   // Nur ein abgelöster Lauf (neue Frage), Stopp oder Live-Ende verhindern das Sprechen. Ein Geräusch während des Nachdenkens
   // (speech_start ohne neue Frage) tut es NICHT mehr; die Antwort wird dann gehalten und nachgeholt (live-turn.ts).
@@ -931,6 +957,7 @@ async function chat(text: string, model = settings.model, spoken = false, tried:
     : "";
   const prompt = clickContext ? `${text}\n\nDer damit gemeinte vorherige Auftrag war: ${clickContext}`
     : text || (attachmentText || images.length ? "Sieh dir die angehängten Dateien an." : "");
+  if (cancelled()) return;   // während der Vorbereitung (Anhänge) gestoppt
   try {
   await brain.prompt(sid, prompt, model, system, (e: BrainEvent) => {
     // Ein Lauf, der von einer neueren Nachricht abgelöst wurde, endet oft "leer" (OpenCode meldet idle vor unserem Abbruch).
@@ -947,7 +974,7 @@ async function chat(text: string, model = settings.model, spoken = false, tried:
       if (alt) {
         switching = true; clearTimeout(ackTimer);
         if (!spoken) broadcast({ type: "notice", text: `${model.split("/").pop()} ist am Limit – wechsle zu ${alt.split("/").pop()}` });
-        brain.abort(sid).then(() => { busySessions.delete(sid); return chat(text, alt, spoken, [...tried, model], fresh, atts, saved, sid); });
+        brain.abort(sid).then(() => { if (cancelled()) return; busySessions.delete(sid); return chat(text, alt, spoken, [...tried, model], fresh, atts, saved, sid); });
         return;
       }
       e = { kind: "error", message: "Alle Gratis-Modelle sind am Limit. Wähle ein lokales Modell (LM Studio) oder warte etwas." };
@@ -974,7 +1001,7 @@ async function chat(text: string, model = settings.model, spoken = false, tried:
     if (e.kind === "error" && /Session not found|NotFoundError/i.test(e.message) && !turn.clickSent && !tried.includes("__session")) {
       switching = true; clearTimeout(ackTimer);
       if (!fresh && session === sid) session = undefined;
-      brain.abort(sid).catch(() => {}).then(() => { busySessions.delete(sid); return chat(text, model, spoken, [...tried, "__session"], fresh, atts, saved, null, sid); });
+      brain.abort(sid).catch(() => {}).then(() => { if (cancelled()) return; busySessions.delete(sid); return chat(text, model, spoken, [...tried, "__session"], fresh, atts, saved, null, sid); });
       return;
     }
     // Lauf ist zu Ende, aber es kam weder Text noch ein Werkzeugaufruf an: bis zu zweimal automatisch neu versuchen
@@ -988,11 +1015,13 @@ async function chat(text: string, model = settings.model, spoken = false, tried:
         vlog(`Leere Antwort von ${model} – neuer Versuch mit ${alt}`);
         broadcast({ type: "notice", text: attempts === 0 ? "Keine Antwort erhalten – ich versuche es noch einmal." : `Wieder keine Antwort – ich versuche es mit ${alt}.`, session: sid });
         brain.abort(sid).catch(() => {}).then(async () => {
+          if (cancelled()) return;
           // die leere Runde samt Nutzer-Nachricht zurücknehmen, sonst steht die Frage nach jedem Versuch noch einmal im Chat
           try {
             const last = (await sessionMessages(sid)).filter(m => m.info?.role === "user").pop();
             if (last?.info?.id) await fetch(`${brain.url}/session/${sid}/revert`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messageID: last.info.id }) });
           } catch { /* dann eben doppelt */ }
+          if (cancelled()) return;
           busySessions.delete(sid); return chat(text, alt, spoken, [...tried, model], fresh, atts, saved, sid);
         });
         return;
@@ -1144,8 +1173,9 @@ async function updateChat(msg: any) {
     if (isHermes(id) && backendRuntime) { await backendRuntime.client(id).deleteSession(backendRuntime.raw(id)); backendRuntime.remove(id); }
     else if (isCli(id)) cliBackends?.remove(id);
     else { const response = await fetch(`${brain.url}/session/${id}`, { method: "DELETE" });
-      if (!response.ok) throw new Error(`Chat konnte nicht gelöscht werden (${response.status})`); }
+      if (!response.ok && response.status !== 404) throw new Error(`Chat konnte nicht gelöscht werden (${response.status})`); }   // 404: schon weg, nur noch aufräumen
     delete chatMeta[id]; saveChatMeta();
+    if (projects.removeChat(id)) broadcast({ type: "projects", ...projects.data() });
     if (session === id) { session = undefined; broadcast({ type: "session", id: null }); broadcast({ type: "messages", session: null, messages: [] }); }
   }
   broadcast({ type: "history", sessions: await history(), folders: folderLabels() });
@@ -1157,7 +1187,9 @@ async function rewindMessage(id: string, messageID: string) {
   const response = await fetch(`${brain.url}/session/${id}/revert`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messageID }) });
   if (!response.ok) throw new Error(`Nachricht konnte nicht zurückgesetzt werden (${response.status})`);
   session = id;
-  broadcast({ type: "messages", session: id, messages: chatHistory(await sessionMessages(id)) });
+  // OpenCode entfernt die zurückgesetzten Nachrichten erst mit der nächsten Anfrage: bis dahin selbst abschneiden, sonst stehen sie doppelt im Chat
+  const messages = await sessionMessages(id), cut = messages.findIndex(m => m.info?.id === messageID);
+  broadcast({ type: "messages", session: id, messages: chatHistory(cut >= 0 ? messages.slice(0, cut) : messages) });
 }
 
 // ---------- Live-Ansicht des Ziels, in dem Jarvis gerade arbeitet ----------
@@ -1220,6 +1252,7 @@ async function stop(all = false, chat = session) {
   hermesStopGeneration++;
   haptics.finish();
   const targets = all ? [...busySessions] : chat && busySessions.has(chat) ? [chat] : [];
+  for (const sid of targets) stops.set(sid, (stops.get(sid) ?? 0) + 1);
   if (all || targets.length >= busySessions.size) stoppedUntil = Date.now() + 1500; // Werkzeuge nur sperren, wenn kein anderer Chat sie braucht
   preview.clear();
   speechEpoch++;
@@ -1424,7 +1457,7 @@ async function runToolInner(target: string, cmd: Record<string, any>) {
 
 // ---------- Erweiterungen: Schrägstrich-Befehle, Skills, MCP, Plugins, Import ----------
 const ocGet = async (path: string): Promise<any> => { try { return await (await fetch(`${brain.url}${path}`, { signal: AbortSignal.timeout(4000) })).json(); } catch { return undefined; } };
-const skillSource = (loc: string) => /built-in/i.test(loc) ? "OpenCode" : loc.includes("/workspace/.opencode/") ? "Jarvis" : loc.includes("/.claude/") ? "Claude" : loc.includes("/.codex/") ? "Codex"
+const skillSource = (path: string, loc = path.replace(/\\/g, "/")) => /built-in/i.test(loc) ? "OpenCode" : loc.includes("/workspace/.opencode/") ? "Jarvis" : loc.includes("/.claude/") ? "Claude" : loc.includes("/.codex/") ? "Codex"
   : loc.includes("/.config/opencode/") ? "OpenCode" : loc.includes("/.agents/") ? "Agents" : "Sonstige";
 const BUILTIN_COMMANDS = [
   { name: "neu", description: "Neuen Chat beginnen" }, { name: "stop", description: "Laufende Antwort abbrechen" },
@@ -1438,6 +1471,8 @@ async function commandList() {
   const oc: any[] = (await ocGet("/command")) ?? [];
   const items = oc.filter(c => c.source !== "skill").map(c => ({ name: c.name, description: String(c.description ?? "").slice(0, 160), source: "command", hint: c.hints?.length ? "Argumente" : undefined }));
   const taken = new Set([...BUILTIN_COMMANDS.map(c => c.name), ...FUNCTION_COMMANDS.map(c => c.name), ...items.map(c => c.name)]);
+  // eigene Befehle sofort anbieten, auch wenn OpenCode nach dem Neuladen noch startet
+  for (const [name, c] of Object.entries(loadStore().commands)) if (!taken.has(name)) { taken.add(name); items.push({ name, description: c.description.slice(0, 160), source: "command", hint: "Argumente" }); }
   const skills = enabledSkills().filter(sk => !taken.has(sk.name)).map(sk => ({ name: sk.name, description: sk.description.slice(0, 160), source: "skill", hint: "Aufgabe" }));
   return [...BUILTIN_COMMANDS.map(c => ({ ...c, source: "builtin" })), ...FUNCTION_COMMANDS.map(c => ({ name: c.name, description: c.description, hint: c.hint, source: "function" })), ...items, ...skills];
 }
@@ -1657,10 +1692,23 @@ Bun.serve<{ kind: string; fresh?: boolean; trusted?: boolean }, {}>({
       try { await socketMessage(ws, String(raw)); } catch (error) {
         recordError({ category: ws.data.kind === "browser" ? "extension" : "daemon", source: `jarvisd/ws-${ws.data.kind}`,
           message: String((error as Error)?.message ?? error), error, context: { bytes: String(raw).length } });
+        if (ws.data.kind === "ui") reportToUi(ws, String(raw), error);
       }
     },
   },
 });
+
+/** Fehler beim Bearbeiten einer Nachricht auch der Oberfläche zeigen; früher blieb dort nur die Ladeanzeige stehen. */
+function reportToUi(ws: ServerWebSocket<{ kind: string; fresh?: boolean; trusted?: boolean }>, raw: string, error: unknown) {
+  let type = ""; try { type = String(JSON.parse(raw)?.type ?? ""); } catch { /* unlesbare Nachricht */ }
+  const text = String((error as Error)?.message ?? error);
+  const message = /unable to connect|ECONNREFUSED|ConnectionRefused|fetch failed|socket connection was closed/i.test(text)
+    ? "OpenCode ist gerade nicht erreichbar und wird neu gestartet. Bitte versuche es gleich noch einmal." : text;
+  if (["chat", "resend", "replace", "run_command"].includes(type)) ws.send(JSON.stringify({ type: "error", message }));
+  else if (["open", "chat_action", "rewind", "project_action", "settings"].includes(type)) ws.send(JSON.stringify({ type: "notice", text: message }));
+  else return;
+  ws.send(JSON.stringify(state()));
+}
 
 // ---------- Fehler-Log-API (docs/errors.md) ----------
 async function errorsRoute(req: Request, u: URL): Promise<Response | undefined> {
@@ -1696,6 +1744,7 @@ async function route(req: Request, srv: any) {
       if (!webProxy.isProxyHost(host)) return new Response("verboten", { status: 403 });
       return srv.upgrade(req, { data: { kind: "page" } }) ? undefined : new Response("upgrade", { status: 400 });
     }
+    if (!allowedRequest(req, u)) return new Response("verboten", { status: 403 });
     if (u.pathname === "/skills") return Response.json(enabledSkills().map(sk => ({ name: sk.name, description: sk.description })));   // für skill_list (mcp.ts)
     if (u.pathname.startsWith("/skills/")) return Response.json(readSkill(decodeURIComponent(u.pathname.slice(8))));                   // für skill_read
     if (u.pathname === "/__jarvis__/open") { // Navigation zu einer echten Adresse: in den Proxy umleiten
@@ -1735,6 +1784,20 @@ async function route(req: Request, srv: any) {
       const { text, model } = await req.json(); await chat(text, model); return Response.json({ ok: true });
     }
     return new Response("jarvisd", { status: 404 });
+}
+
+/** Fremde Webseiten dürfen Jarvis nicht fernsteuern: Browser senden bei POST und WebSocket ihren Ursprung mit, lokale Programme keinen. */
+function allowedRequest(req: Request, u: URL) {
+  const loopback = (host: string) => ["127.0.0.1", "localhost", "[::1]"].includes(host);
+  if (!loopback(u.hostname)) return false;                       // fremder Name, der auf 127.0.0.1 zeigt (DNS-Rebinding)
+  const origin = req.headers.get("origin");
+  if (!origin || (["GET", "HEAD"].includes(req.method) && !["/ui", "/browser"].includes(u.pathname))) return true;
+  if (trustedUiOrigin(origin)) return true;
+  try {
+    const o = new URL(origin);
+    if (o.protocol === "chrome-extension:") return u.pathname === "/browser" || u.pathname.startsWith("/errors");
+    return ["http:", "https:"].includes(o.protocol) && loopback(o.hostname);   // z. B. Entwicklungsserver der Oberfläche
+  } catch { return false; }
 }
 
 function trustedUiOrigin(origin: string | null) {
@@ -1934,7 +1997,7 @@ async function socketMessage(ws: ServerWebSocket<{ kind: string; fresh?: boolean
       else if (typeof msg.type === "string" && msg.type.startsWith("ext_")) {
         try {
           ws.send(JSON.stringify(await extensionMessage(msg)));
-          if (msg.type === "ext_skill" || msg.type === "ext_import")
+          if (["ext_skill", "ext_import", "ext_command", "ext_plugin"].includes(msg.type))
             broadcast({ type: "commands", items: await commandList() });
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -1947,7 +2010,8 @@ async function socketMessage(ws: ServerWebSocket<{ kind: string; fresh?: boolean
         const name = String(msg.name ?? ""), args = String(msg.args ?? "");
         const fn = FUNCTION_COMMANDS.find(c => c.name === name);
         const skill = skillCatalog().find(sk => sk.name === name);
-        const found = fn || skill ? undefined : ((await ocGet("/command")) as any[] | undefined)?.find(c => c.name === name);
+        // eigene Befehle aus dem Speicher: die Datei für OpenCode enthält zusätzlich eine Kennzeichnung, die nicht in den Chat gehört
+        const own = loadStore().commands, found = fn || skill ? undefined : Object.hasOwn(own, name) ? own[name] : ((await ocGet("/command")) as any[] | undefined)?.find(c => c.name === name);
         if (fn) {
           if (fn.mode && settings.mode !== fn.mode) { settings = { ...settings, mode: fn.mode }; save(); broadcast(state()); }   // /computer schaltet die Computer-Steuerung ein
           await chat(expandTemplate(fn.template, args), msg.model, false, [], ws.data.fresh);
@@ -1989,7 +2053,11 @@ try { await brain.start(); } catch (error) {
   console.error(error);
   process.exit(1);
 }
+brainReady = true;
 models = await listModels();
+// Oberflächen, die schon während des Starts verbunden waren (z. B. nach einem Daemon-Neustart), kennen weder Modelle noch Verlauf
+broadcast(state());
+void history().then(sessions => broadcast({ type: "history", sessions, folders: folderLabels() })).then(() => syncProjects());
 void repairChatTitles();
 setInterval(() => void repairChatTitles(), TITLE_RETRY_MS);
 console.log(`jarvisd bereit: http://127.0.0.1:${PORT} · ${models.length} Modelle · Standard ${settings.model}`);

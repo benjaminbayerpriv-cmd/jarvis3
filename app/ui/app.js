@@ -108,7 +108,7 @@ function handle(m) {
       break;
     case "live_unspoken": if (live.on) liveUnspoken(m.text); break; // Antwort konnte nicht gesprochen werden: wenigstens zeigen
     case "tabs": viewerTabsMessage(m); break;
-    case "commands": slashItems = m.items || []; renderSlash(); break;
+    case "commands": slashItems = m.items || []; renderSlash(); for (const done of slashWaiters.splice(0)) done(); break;
     case "extensions": renderExtensions(m); break;
     case "ext_scan": renderImport(m); break;
     // Backend-Wechsel: Nachrichten nach dem Vertrag aus PR #63 (Formen in backends.js, docs/backend-ui.md)
@@ -193,7 +193,9 @@ $("#logoFile").addEventListener("change", async event => {
 });
 $("#logoClear").addEventListener("click", () => { $("#setLogo-hint").textContent = ""; send({ type: "logo_clear", none: true }); });
 $("#logoDefault").addEventListener("click", () => { $("#setLogo-hint").textContent = ""; send({ type: "logo_clear" }); });
+let markedSession = null;
 function renderState() {
+  if (markedSession !== currentSession) { markedSession = currentSession; renderHistory(historySessions); }   // gezeigten Chat in der Seitenleiste markieren
   renderLogo();
   renderAppName();
   renderLimitChip();
@@ -409,6 +411,17 @@ function finishTurn(note) {
   send({ type: "history" }); send({ type: "projects" });
 }
 function showNotice(text) {
+  const dialog = document.querySelector("dialog[open]");
+  if (dialog) return dialogNote(dialog, text);   // im Chat dahinter wäre der Hinweis nicht zu sehen
+  setZero(false);                                // im leeren Chat ist der Verlauf sonst ausgeblendet
+  if (!current && !state.busy) {                 // Hinweis ohne laufende Antwort: eigene Zeile, ohne Ladeanzeige
+    const n = $("#tplJarvis").content.firstElementChild.cloneNode(true);
+    n.classList.add("done");
+    const line = document.createElement("p"); line.className = "notice"; line.textContent = text;
+    n.querySelector(".blocks").append(line); turns.append(n);
+    conv.scrollTop = conv.scrollHeight;
+    return;
+  }
   if (!current) startJarvis();
   const p = document.createElement("p");
   p.className = "notice";
@@ -416,6 +429,12 @@ function showNotice(text) {
   blocksOf().append(p);
   current.blocks.push({ kind: "notice", el: p });
   stickToBottom();
+}
+function dialogNote(dialog, text) {
+  let note = dialog.querySelector(".dialog-note");
+  if (!note) { note = document.createElement("p"); note.className = "dialog-note"; note.setAttribute("role", "status"); dialog.append(note); }
+  note.textContent = text;
+  clearTimeout(dialogNote.t); dialogNote.t = setTimeout(() => note.remove(), 6000);
 }
 // Gesprochene Äußerung, die der Daemon an das Modell schickt (Fetzen sind schon zusammengefasst)
 function heardUser(m) {
@@ -428,6 +447,7 @@ function heardUser(m) {
 }
 function showError(msg) {
   if (/abort/i.test(String(msg))) return;
+  setZero(false);
   if (!current) startJarvis();
   current.el.classList.remove("empty");
   const p = document.createElement("p");
@@ -499,7 +519,9 @@ $("#composer").addEventListener("submit", e => {
     updateSend();
   });
 });
-$("#stop").onclick = () => send({ type: "stop" });
+$("#stop").onclick = () => stopShown();
+// den gezeigten Chat nennen: sonst stoppt der Daemon den, den zuletzt irgendeine Oberfläche geöffnet hat
+const stopShown = () => send({ type: "stop", ...(currentSession ? { session: currentSession } : {}) });
 $("#emergencyStop").onclick = () => send({ type: "stop", all: true });
 
 // ---------- Anhänge (Fotos und Dateien) ----------
@@ -724,7 +746,7 @@ window.addEventListener("blur", releaseHistory);
 function renderHistory(list = []) {
   if (historyPressed) { historyPending = list; return; }
   historyPending = null;
-  const sig = JSON.stringify([list, chatFolderNames, $("#chatSearch").value, localStorage.getItem("jarvis.collapsedFolders"), localStorage.getItem("jarvis.collapsedHistorySections")]);
+  const sig = JSON.stringify([list, currentSession, chatFolderNames, $("#chatSearch").value, localStorage.getItem("jarvis.collapsedFolders"), localStorage.getItem("jarvis.collapsedHistorySections")]);
   if (sig === historySig && chatHistory.childElementCount) return;
   historySig = sig;
   historySessions = list;
@@ -746,7 +768,7 @@ function renderHistory(list = []) {
     return isOpen();
   };
   const appendChat = (s, parent) => {
-    const li = document.createElement("li"); li.className = "history-chat"; li.classList.toggle("active", !!s.active); li.classList.toggle("running", !!s.running); li.dataset.id = s.id;
+    const li = document.createElement("li"); li.className = "history-chat"; li.classList.toggle("active", s.id === currentSession); li.classList.toggle("running", !!s.running); li.dataset.id = s.id;
     if (!s.folder) li.dataset.chatDropFolder = "";
     const title = document.createElement("button"); title.className = "history-title";
     title.textContent = s.title || "Unterhaltung";
@@ -892,7 +914,8 @@ function exChatRow(c) {
   const open = () => { openChat(c.id); $("#projectsDialog").close(); };
   li.onclick = open; li.onkeydown = e => { if (e.key === "Enter") open(); };
   li.querySelector(".ex-acts").append(
-    exBtn("move", "In Projekt verschieben", b => exMoveMenu(b, to => projectAction({ op: "assign", id: c.id, projectId: to, by: "manual" }))));
+    exBtn("move", "In Projekt verschieben", b => exMoveMenu(b, to => projectAction({ op: "assign", id: c.id, projectId: to, by: "manual" }))),
+    exBtn("trash", "Löschen", () => showChatAction("delete", c.id, c.title)));
   return li;
 }
 function exTreeNode(parent, depth, host) {
@@ -1649,7 +1672,7 @@ function renderUsage(m) {
     a.textContent = x.model; c.textContent = `${fmtTokens(x.total)} · ${x.calls}×`; row.append(a, c); list.append(row);
   }
   const first = m.buckets[0]?.label, last = m.buckets.at(-1)?.label;
-  $("#usageNote").textContent = (m.total && first ? `${first} bis ${last}. ` : "") +
+  $("#usageNote").textContent = (m.total && first ? `${first} bis ${last.replace(/\.$/, "")}. ` : "") +
     (m.estimatedShare > 0 ? `${Math.round(m.estimatedShare * 100)} % der Tokens sind geschätzt (Anbieter lieferte keine Zahlen).` : "");
 }
 function fillModelSelect(sel, selected) {
@@ -1759,7 +1782,7 @@ function closeLive() {
 }
 $("#liveBtn").onclick = openLive;
 $("#liveEnd").onclick = closeLive;
-$("#liveInterrupt").onclick = () => send({ type: "stop" });
+$("#liveInterrupt").onclick = () => stopShown();
 $("#liveMute").onclick = () => {
   live.muted = !live.muted;
   $("#liveMute").classList.toggle("muted", live.muted);
@@ -1862,6 +1885,7 @@ window.__jarvisDebug = { handle };
 
 
 // ---------- Schrägstrich-Befehle im Chat ----------
+const slashWaiters = [];   // warten auf die Befehlsliste
 let slashItems = [], slashIndex = 0, slashOpen = false, slashAsked = false;
 const SOURCE_LABEL = { builtin: "Jarvis", function: "Funktion", command: "Befehl", skill: "Skill" };
 function slashQuery() { const v = input.value; return v.startsWith("/") && !/\s/.test(v) ? v.slice(1).toLowerCase() : null; }
@@ -1913,7 +1937,7 @@ async function runSlash(text) {
   const open = openSettings;
   switch (name) {
     case "neu": $("#newChat").click(); return done();
-    case "stop": send({ type: "stop" }); return done();
+    case "stop": stopShown(); return done();
     case "live": openLive(); return done();
     case "diktat": $("#dictate").click(); return done();
     case "vorschau": toggleViewer(); return done();
@@ -1935,8 +1959,11 @@ async function runSlash(text) {
       return done();
     }
   }
+  if (!slashItems.length) { // eingefügter oder schnell getippter Befehl: kurz auf die Liste warten statt den Nutzer noch einmal senden zu lassen
+    await new Promise(done => { slashWaiters.push(done); send({ type: "commands" }); setTimeout(done, 8000); });
+    if (!slashItems.length) { showNotice("Die Befehle konnten nicht geladen werden. Bitte gleich noch einmal versuchen."); return false; }
+  }
   const known = slashItems.find(i => i.name.toLowerCase() === name);
-  if (!known && !slashItems.length) { send({ type: "commands" }); showNotice("Befehle werden geladen … bitte gleich noch einmal."); return false; }
   if (!known) { showNotice(`Den Befehl „/${name}“ gibt es nicht. /hilfe zeigt alle.`); return false; }
   addUser("/" + name + (args ? " " + args : ""));
   startJarvis();

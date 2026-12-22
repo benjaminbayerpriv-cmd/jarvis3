@@ -25,7 +25,7 @@ test("Logo speichern, ersetzen, entfernen; Datei nur für den Nutzer lesbar; ohn
   expect(store.version()).toBe(0);
   const v = store.save(PIXEL);
   expect(v).toBeGreaterThan(0); expect(store.version()).toBe(v);
-  expect(readdirSync(dir)).toEqual(["logo.png"]); expect(statSync(join(dir, "logo.png")).mode & 0o077).toBe(0);
+  expect(readdirSync(dir)).toEqual(["logo.png"]); if (process.platform !== "win32") expect(statSync(join(dir, "logo.png")).mode & 0o077).toBe(0);
   expect(new LogoStore(dir).version()).toBe(v);                    // bleibt nach Neustart
   store.save(png(64, 64).toString("base64")); expect(store.version()).toBeGreaterThan(0);
   store.clear(); expect(store.version()).toBe(0); expect(readdirSync(dir)).toEqual([]);      // zurück zum Standard
