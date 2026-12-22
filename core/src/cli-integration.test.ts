@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 const freePort = () => { const s = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() }); const p = s.port!; s.stop(); return p; };
 
 // Echter jarvisd (index.ts) mit isoliertem HOME; „claude“ und „codex“ sind Ersatzprogramme im Suchpfad. Kein Konto, kein Netz.
-test("isolierter Daemon: Claude Code und Codex als Backends (Chat, Fortsetzen, Verlauf, Stopp, Schlüssel-Ablehnung)", async () => {
+// Ersatzprogramme sind sh-Skripte: unter Windows deckt daemon-guard.test.ts den Daemon ab
+test.if(process.platform !== "win32")("isolierter Daemon: Claude Code und Codex als Backends (Chat, Fortsetzen, Verlauf, Stopp, Schlüssel-Ablehnung)", async () => {
   const root = mkdtempSync(join(tmpdir(), "jarvis-cli-")), bin = join(root, "bin"), log = join(root, "calls.log"); mkdirSync(bin);
   const oc = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
     const path = new URL(req.url).pathname;
@@ -41,7 +42,7 @@ echo '{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"A
 echo '{"type":"turn.completed"}'
 `, { mode: 0o755 });
   const daemonPort = freePort();
-  const proc = Bun.spawn([process.execPath, "run", "src/index.ts"], { cwd: import.meta.dir + "/..", stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, JARVIS_NO_SIDECAR: "1", JARVIS_PORT: String(daemonPort), JARVIS_OPENCODE_PORT: String(oc.port), JARVIS_HERMES_HOME: join(root, "hermes") } });
+  const proc = Bun.spawn([process.execPath, "run", "src/index.ts"], { cwd: import.meta.dir + "/..", stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: root, USERPROFILE: root, PATH: `${bin}:${process.env.PATH}`, JARVIS_NO_SIDECAR: "1", JARVIS_PORT: String(daemonPort), JARVIS_OPENCODE_PORT: String(oc.port), JARVIS_HERMES_HOME: join(root, "hermes") } });
   let ws: WebSocket | undefined;
   try {
     for (let i = 0; i < 100; i++) { try { if ((await fetch(`http://127.0.0.1:${daemonPort}/health`)).ok) break; } catch {} await Bun.sleep(50); }

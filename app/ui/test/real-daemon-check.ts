@@ -21,7 +21,7 @@ writeFileSync(fake, `Bun.serve({ hostname:'127.0.0.1', port:Number(process.env.A
 writeFileSync(join(bin, "hermes"), `#!/bin/sh\nexec '${process.execPath}' '${fake}'\n`, { mode: 0o755 });
 const hermesPort = freePort(), daemonPort = freePort();
 const proc = Bun.spawn([process.execPath, "run", "src/index.ts"], { cwd: process.env.JARVIS_CORE ?? join(import.meta.dir, "../../../core"), stdout: "pipe", stderr: "pipe",
-  env: { ...process.env, HOME: root, PATH: `${bin}:${process.env.PATH}`, JARVIS_NO_SIDECAR: "1", JARVIS_PORT: String(daemonPort), JARVIS_OPENCODE_PORT: String(oc.port), JARVIS_HERMES_HOME: join(root, "hermes") } });
+  env: { ...process.env, HOME: root, USERPROFILE: root, PATH: `${bin}:${process.env.PATH}`, JARVIS_NO_SIDECAR: "1", JARVIS_PORT: String(daemonPort), JARVIS_OPENCODE_PORT: String(oc.port), JARVIS_HERMES_HOME: join(root, "hermes") } });
 const results: string[] = []; let fail = 0;
 const check = (name: string, ok: boolean, extra = "") => { results.push(`${ok ? "OK  " : "FEHL"} ${name}${ok ? "" : " " + extra}`); if (!ok) fail++; };
 try {
