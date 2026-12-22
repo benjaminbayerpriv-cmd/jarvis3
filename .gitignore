@@ -8,3 +8,4 @@ tools/uimap-mac/bin/
 workspace/
 core/node_modules/
 speech/.venv/
+discord/node_modules/
