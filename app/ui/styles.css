@@ -112,6 +112,7 @@ html.tauri { --inset-top: 28px; }
 .rail-item:hover { background: var(--state-hover); }
 .rail-item.selected { background: #171717; }                              /* „Neuer Chat“ wie bei Gemini hervorgehoben */
 .rail-item.selected:hover { background: #1c1c1c; }
+:root[data-theme="light"] .rail-item.selected, :root[data-theme="light"] .rail-item.selected:hover { background: var(--surface-highest); }
 .app[data-rail="open"] .rail-item { padding: 0 6px; gap: 10px; }
 .app[data-rail="open"] .rail-top .rail-item { padding: 0; gap: 0; }
 .rail-item.selected { font-weight: 500; }
@@ -601,6 +602,7 @@ kbd { font-family: var(--font); font-size: 12px; opacity: .8; }
 .bubble-files { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .bubble-files:last-child { margin-bottom: 0; }
 .bubble-files .chip { background: color-mix(in srgb, var(--on-surface) 8%, transparent); padding-right: 12px; }
+.dialog-note { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 5; max-width: min(520px, calc(100% - 40px)); margin: 0; padding: 10px 16px; border-radius: 12px; background: var(--surface-high); color: var(--on-surface); font-size: 14px; line-height: 20px; box-shadow: 0 4px 16px rgba(0, 0, 0, .35); }
 .attach-note { max-width: 708px; margin: 0 auto 8px; padding: 8px 14px; border-radius: 12px; background: var(--surface-low); color: var(--on-surface); font-size: 14px; }
 body.dropping::after {
   content: "Dateien hier ablegen"; position: fixed; inset: 12px; z-index: 50; display: grid; place-items: center;
@@ -818,6 +820,7 @@ body:has(.viewer:not([hidden])) .live-controls { flex-wrap: wrap; gap: clamp(8px
 .settings-sheet .setting :disabled { cursor: default; opacity: .5; }
 .settings-sheet .setting .chip-btn { flex-shrink: 0; }
 .set-search { margin: 0 0 8px; flex-shrink: 0; }
+.set-search input { min-width: 0; }
 .set-results { list-style: none; margin: 0; padding: 0 16px 20px; overflow: auto; }
 .set-results li + li { border-top: 1px solid var(--outline-variant); }
 .set-result { width: 100%; display: flex; align-items: baseline; justify-content: space-between; gap: 12px; text-align: left; padding: 12px; border-radius: 8px; }
@@ -975,9 +978,10 @@ body:has(.viewer:not([hidden])) .live-controls { flex-wrap: wrap; gap: clamp(8px
 .be-body .setting { align-items: flex-start; }
 .be-row > div:first-child { flex: 1 1 200px; }
 .be-field { display: flex; align-items: center; gap: 8px; flex: 0 1 300px; min-width: 0; }
-.be-field input, .be-field select, .be-row select { flex: 1; min-width: 0; height: 38px; padding: 0 12px; border-radius: var(--r-s); border: 1px solid var(--outline-variant); background: var(--surface); color: var(--on-surface); font: inherit; font-size: 14px; outline: none; }
-.be-row select { max-width: 300px; flex: 0 1 300px; }
-.be-field input:focus, .be-row select:focus { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.be-body > .be-result { padding: 4px 16px 14px; }
+.be-field input, .be-field select, .be-row select, .be-row > input[type="text"] { flex: 1; min-width: 0; height: 38px; padding: 0 12px; border-radius: var(--r-s); border: 1px solid var(--outline-variant); background: var(--surface); color: var(--on-surface); font: inherit; font-size: 14px; outline: none; }
+.be-row select, .be-row > input[type="text"] { max-width: 300px; flex: 0 1 300px; }
+.be-field input:focus, .be-row > input[type="text"]:focus, .be-row select:focus { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
 .be-field input[aria-invalid="true"], .be-row select[aria-invalid="true"] { border-color: var(--error); }
 .be-field input:disabled, .be-row select:disabled { opacity: .55; }
 .be-field input[type="password"] { letter-spacing: .08em; }
@@ -1022,6 +1026,8 @@ body:has(.viewer:not([hidden])) .live-controls { flex-wrap: wrap; gap: clamp(8px
 
 /* Schmale Fenster: der Modellname wird kurz, damit das Eingabefeld Platz behält */
 @media (max-width: 520px) { .model-btn { max-width: 96px; padding: 0 4px 0 8px; } .model-btn .model-name { font-size: 14px; } }
+.composer-wrap { container: composer / inline-size; }   /* ebenso, wenn die Vorschau den Chat schmal macht */
+@container composer (max-width: 520px) { .model-btn { max-width: 96px; padding: 0 4px 0 8px; } .model-btn .model-name { font-size: 14px; } }
 
 /* Logo: Seitenleiste und Einstellung */
 .rail-logo { display: none; flex: none; width: 24px; height: 24px; margin-left: 6px; object-fit: contain; border-radius: 4px; }
