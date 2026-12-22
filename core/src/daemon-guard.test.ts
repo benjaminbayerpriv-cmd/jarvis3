@@ -36,8 +36,8 @@ beforeAll(async () => {
 afterAll(async () => { proc?.kill(); await proc?.exited; oc.stop(true); rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
 
 const post = (origin?: string) => fetch(`${base}/projects`, { method: "POST", headers: { "content-type": "text/plain", ...(origin ? { origin } : {}) }, body: '{"op":"unbekannt"}' }).then(r => r.status);
-const socket = (origin?: string) => new Promise<boolean>(resolve => {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ui`, (origin ? { headers: { origin } } : {}) as any);
+const socket = (origin?: string, path = "/ui") => new Promise<boolean>(resolve => {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, (origin ? { headers: { origin } } : {}) as any);
   ws.onopen = () => { ws.close(); resolve(true); }; ws.onerror = () => resolve(false);
 });
 
@@ -47,6 +47,11 @@ test("fremde Webseiten können keine Aktion auslösen und keine Oberfläche öff
   for (const origin of ["https://evil.example", "null", `http://p0123.localhost:${port}`, "chrome-extension://abc"]) { expect(await post(origin)).toBe(403); expect(await socket(origin)).toBe(false); }
   for (const origin of [undefined, base, "http://tauri.localhost", "tauri://localhost"]) { expect(await post(origin)).toBe(400); expect(await socket(origin)).toBe(true); }   // 400 = angenommen, Aktion unbekannt
   expect((await fetch(`${base}/projects`, { headers: { host: `evil.example:${port}` } })).status).toBe(403);
+});
+
+test("die Chrome-Erweiterung darf sich weiter verbinden, fremde Webseiten nicht als Erweiterung ausgeben", async () => {
+  expect(await socket("chrome-extension://abcdefghijklmnop", "/browser")).toBe(true);
+  for (const origin of ["https://evil.example", "null", `http://p0123.localhost:${port}`]) expect(await socket(origin, "/browser")).toBe(false);
 });
 
 test("Visualisierungen liefern nichts außerhalb ihres Ordners", async () => {
