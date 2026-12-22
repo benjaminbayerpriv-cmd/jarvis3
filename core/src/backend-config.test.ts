@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { BackendStore, parseBackendConfig } from "./backend-config";
 const roots: string[] = [];
@@ -22,4 +22,12 @@ test.if(process.platform !== "win32")("Schlüssel getrennt und nur für Besitzer
 test.if(process.platform !== "win32")("unsichere Rechte und symbolische Links werden abgelehnt", () => {
   const root = setup(), store = new BackendStore(root); store.setKey("x"); chmodSync(join(root, "backend", "hermes.key"), 0o644); expect(() => store.getKey()).toThrow();
   rmSync(join(root, "backend", "hermes.key")); symlinkSync("/etc/passwd", join(root, "backend", "hermes.key")); expect(() => store.getKey()).toThrow();
+});
+test.if(process.platform === "win32")("Windows: Schlüssel lesen und schreiben, Zugriff nur für den angemeldeten Benutzer", () => {
+  const root = setup(), store = new BackendStore(root); store.setKey("secret"); store.setKey("secret-2"); expect(new BackendStore(root).getKey()).toBe("secret-2");
+  for (const path of [join(root, "backend"), join(root, "backend", "hermes.key")]) {
+    const acl = Bun.spawnSync(["icacls", path]).stdout.toString().split(/\r?\n/).filter(line => /:\(/.test(line));
+    expect(acl).toHaveLength(1); expect(acl[0].toLowerCase()).toContain(userInfo().username.toLowerCase());
+  }
+  store.setKey(null); expect(store.getKey()).toBeNull();
 });

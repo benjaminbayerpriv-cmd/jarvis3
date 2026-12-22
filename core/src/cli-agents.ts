@@ -175,6 +175,10 @@ type Active = { proc: ReturnType<typeof Bun.spawn>; aborted: boolean; finished: 
 
 /** Beendet einen Prozess samt aller Unterprozesse (Werkzeug-Server, Shells), damit nichts Ausgabe oder Bildschirm weiter belegt. */
 export function killTree(pid: number, signal: NodeJS.Signals = "SIGTERM") {
+  if (process.platform === "win32") {   // kein pgrep, keine Signale: taskkill beendet den ganzen Baum
+    Bun.spawnSync(["taskkill", "/PID", String(pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore" });
+    return;
+  }
   try {
     const kids = Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString().split("\n").map(Number).filter(n => n > 0);
     for (const kid of kids) killTree(kid, signal);

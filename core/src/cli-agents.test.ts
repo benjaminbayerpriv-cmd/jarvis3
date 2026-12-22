@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CliAgent, ClaudeParser, CodexParser, claudeArgs, cliModelId, codexArgs, defaultCliConfig, newParser, parseCliConfig, type CliEnv, type CliRun } from "./cli-agents";
+import { CliAgent, ClaudeParser, CodexParser, claudeArgs, cliModelId, codexArgs, defaultCliConfig, killTree, newParser, parseCliConfig, type CliEnv, type CliRun } from "./cli-agents";
 import type { BrainEvent } from "./opencode";
 
 const fixture = (name: string) => readFileSync(join(import.meta.dir, "fixtures/cli", name), "utf8").split("\n").filter(Boolean);
@@ -131,7 +131,7 @@ describe("Aufruf und Einstellungen", () => {
 });
 
 // Ein falsches „Programm“ (Skript), damit Ablauf, Fortsetzen und Abbrechen ohne Konto und Netz geprüft werden
-describe("Ausführung mit Ersatzprogramm", () => {
+describe.if(process.platform !== "win32")("Ausführung mit Ersatzprogramm", () => {
   const dir = mkdtempSync(join(tmpdir(), "cli-agent-"));
   const script = (name: string, body: string) => { const p = join(dir, name); writeFileSync(p, `#!/bin/sh\n${body}\n`); chmodSync(p, 0o755); return p; };
   const agent = (bin: string, kind: "claude" | "codex" = "claude") => new CliAgent({ ...env, workspace: dir, bin: { [kind]: bin } }, 500);
@@ -184,3 +184,15 @@ describe("Ausführung mit Ersatzprogramm", () => {
     const cxOut = script("cx-out", `echo "Not logged in" >&2; exit 1`); expect(await agent(cxOut, "codex").status("codex")).toMatchObject({ loggedIn: false });
   });
 });
+
+test("killTree beendet auch Unterprozesse", async () => {
+  const child = "setTimeout(() => {}, 60000)";
+  const p = Bun.spawn([process.execPath, "-e", `const c = Bun.spawn([process.execPath, "-e", ${JSON.stringify(child)}]); console.log(c.pid); setTimeout(() => {}, 60000)`], { stdout: "pipe", stderr: "ignore" });
+  const { value } = await (p.stdout as ReadableStream<Uint8Array>).getReader().read();
+  const kid = Number(new TextDecoder().decode(value).trim()); expect(kid).toBeGreaterThan(0);
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  expect(alive(kid)).toBe(true);
+  killTree(p.pid, "SIGKILL"); await p.exited;
+  for (let i = 0; i < 50 && alive(kid); i++) await Bun.sleep(50);
+  expect(alive(kid)).toBe(false);
+}, 15000);

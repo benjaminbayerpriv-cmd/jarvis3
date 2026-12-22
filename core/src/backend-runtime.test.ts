@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BackendRuntime, isHermes } from "./backend-runtime";
 
-test.if(process.platform !== "win32")("Backend und Chat bleiben nach Neustart servergebunden", async () => {
+test("Backend und Chat bleiben nach Neustart servergebunden", async () => {
   const home = mkdtempSync(join(tmpdir(), "jarvis-runtime-"));
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ session: { id: "api_abc" } }) });
   try {

@@ -49,7 +49,7 @@ Zeigt, wie viel vom Kontingent verbraucht ist, **ohne Modellaufruf** (kein Verbr
 
 * Claude Code: Jarvis vergibt die Sitzungs-ID (`--session-id`, danach `--resume`). Codex: die Thread-ID kommt im ersten Lauf (`thread.started`), danach `codex exec resume`.
 * Den **Verlauf führt Jarvis selbst** (Text der Nachrichten und Dateinamen) in der geschützten Ablage `~/.jarvis3/backend/` (Dateirechte 0700/0600, nicht
-  verschlüsselt, Windows noch nicht unterstützt). Das Programm speichert zusätzlich seine eigene Sitzung (`~/.claude`, `~/.codex`) nach seinen Regeln.
+  verschlüsselt, unter Windows per Zugriffsliste nur für den Benutzer). Das Programm speichert zusätzlich seine eigene Sitzung (`~/.claude`, `~/.codex`) nach seinen Regeln.
 * Die Jarvis-Anweisungen gehen bei Claude Code als `--append-system-prompt`, bei Codex (keine getrennte Systemanweisung) vor die erste Nachricht der Unterhaltung.
 
 ## Grenzen (Stand jetzt)

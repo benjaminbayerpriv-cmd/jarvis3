@@ -94,7 +94,7 @@ test("Nachrichten: Konfiguration trägt Gateway, Anbieter, Modell, Modellserver 
 test("Schlüsselhinweis nennt nur tatsächliche Eigenschaften: Dateirechte, nicht verschlüsselt, kein Windows", () => {
   expect(KEY_STORAGE_NOTE).toContain("Dateirechte");
   expect(KEY_STORAGE_NOTE).toContain("nicht verschlüsselt");
-  expect(KEY_STORAGE_NOTE).toContain("Windows wird noch nicht unterstützt");
+  expect(KEY_STORAGE_NOTE).not.toContain("Windows wird noch nicht unterstützt");
   expect(KEY_STORAGE_NOTE).not.toMatch(/(?<!nicht )verschlüsselt gespeichert|Schlüsselbund|Keychain/i);
   expect(PROVIDER_KEY_NOTE).toContain("nicht verschlüsselt");
   expect(PROVIDER_KEY_NOTE).toContain("Umgebungsvariable");

@@ -1,4 +1,5 @@
 import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { hermesUrl } from "./hermes";
 export type BackendConfig = { provider: string; model: string; baseUrl: string; modelBaseUrl: string; modelSupportsVision: boolean };
@@ -21,26 +22,41 @@ export function parseBackendConfig(input: unknown): BackendConfig {
   if (v.modelSupportsVision !== undefined && typeof v.modelSupportsVision !== "boolean") throw new Error("Bildfähigkeit ungültig");
   return { provider: v.provider, model: v.model.trim(), baseUrl, modelBaseUrl, modelSupportsVision: v.modelSupportsVision === true };
 }
-// Geschützte Datei (0600), keine Verschlüsselung; Windows noch nicht unterstützt.
+const WINDOWS = process.platform === "win32";
+/** Windows kennt keine 0700-Rechte: Vererbung aus und Zugriff nur für den angemeldeten Benutzer; neue Dateien im Ordner erben das. */
+function restrictToUser(dir: string) {
+  const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+  const who = Bun.spawnSync([join(system, "whoami.exe"), "/user", "/fo", "csv", "/nh"], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
+  const sid = /S-1-[\d-]+/.exec(who)?.[0];
+  const account = sid ? `*${sid}` : userInfo().username;
+  const r = Bun.spawnSync([join(system, "icacls.exe"), dir, "/inheritance:r", "/grant:r", `${account}:(OI)(CI)F`, "/q"], { stdout: "ignore", stderr: "ignore" });
+  if (r.exitCode !== 0) throw new Error("Backend-Verzeichnis ist nicht geschützt");
+}
+// Geschützte Datei (0600, unter Windows per Zugriffsliste nur für den Benutzer), keine Verschlüsselung.
 export class BackendStore {
   private dir: string;
+  private restricted = false;
   constructor(home: string) { this.dir = join(home, "backend"); }
   private prepare() {
-    if (process.platform === "win32") throw new Error("Geschützte Schlüsseldateien werden unter Windows noch nicht unterstützt");
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const s = lstatSync(this.dir);
-    if (!s.isDirectory() || s.isSymbolicLink() || (s.mode & 0o077) || (typeof process.getuid === "function" && s.uid !== process.getuid())) throw new Error("Backend-Verzeichnis ist nicht geschützt");
+    if (!s.isDirectory() || s.isSymbolicLink()) throw new Error("Backend-Verzeichnis ist nicht geschützt");
+    if (WINDOWS) { if (!this.restricted) { restrictToUser(this.dir); this.restricted = true; } return; }
+    if ((s.mode & 0o077) || (typeof process.getuid === "function" && s.uid !== process.getuid())) throw new Error("Backend-Verzeichnis ist nicht geschützt");
   }
   read(name: string): string | undefined {
     this.prepare(); let fd: number;
-    try { fd = openSync(join(this.dir, name), constants.O_RDONLY | constants.O_NOFOLLOW); }
+    try {
+      if (WINDOWS && lstatSync(join(this.dir, name)).isSymbolicLink()) throw new Error("Backend-Datei ist nicht geschützt");   // O_NOFOLLOW gibt es dort nicht
+      fd = openSync(join(this.dir, name), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    }
     catch (e: any) { if (e.code === "ENOENT") return undefined; throw e; }
-    try { const s = fstatSync(fd); if (!s.isFile() || (s.mode & 0o077) || (typeof process.getuid === "function" && s.uid !== process.getuid())) throw new Error("Backend-Datei ist nicht geschützt"); return readFileSync(fd, "utf8"); }
+    try { const s = fstatSync(fd); if (!s.isFile() || (!WINDOWS && (s.mode & 0o077)) || (typeof process.getuid === "function" && s.uid !== process.getuid())) throw new Error("Backend-Datei ist nicht geschützt"); return readFileSync(fd, "utf8"); }
     finally { closeSync(fd); }
   }
   write(name: string, value: string) {
     this.prepare(); const temp = join(this.dir, `.${name}.${crypto.randomUUID()}`); let fd: number | undefined;
-    try { fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); fchmodSync(fd, 0o600); writeFileSync(fd, value, "utf8"); closeSync(fd); fd = undefined; renameSync(temp, join(this.dir, name)); }
+    try { fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600); if (!WINDOWS) fchmodSync(fd, 0o600); writeFileSync(fd, value, "utf8"); closeSync(fd); fd = undefined; renameSync(temp, join(this.dir, name)); }
     finally { if (fd !== undefined) closeSync(fd); try { unlinkSync(temp); } catch {} }
   }
   /** Löscht eine Datei der Ablage (fehlende Datei ist kein Fehler). */
